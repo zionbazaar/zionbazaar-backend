@@ -25,6 +25,13 @@ const productSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now }
   }],
   tags: [String],
+  specialBadges: [String],
+  weight: { type: Number, default: 0.5 }, // in kg
+  dimensions: {
+    length: { type: Number, default: 10 }, // in cm
+    width: { type: Number, default: 10 },
+    height: { type: Number, default: 10 }
+  },
   isFeatured: { type: Boolean, default: false },
   isActive: { type: Boolean, default: true },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }

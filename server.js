@@ -22,6 +22,8 @@ const uploadRoutes = require('./routes/upload');
 const wishlistRoutes = require('./routes/wishlist');
 const couponRoutes = require('./routes/coupon');
 const chatbotRoutes = require('./routes/chatbot');
+const shippingRoutes = require('./routes/shipping');
+const settingsRoutes = require('./routes/settings');
 
 // Import Error Handler
 const errorHandler = require('./middleware/errorHandler');
@@ -33,6 +35,9 @@ connectDB();
 // Initialize Express App
 const app = express();
 
+// Trust proxy (Required for Render, Heroku, etc. to read client IP correctly)
+app.set('trust proxy', 1);
+
 // ---------------------------
 // Security Middlewares
 // ---------------------------
@@ -42,6 +47,7 @@ app.use(cors());
 // ---------------------------
 // Rate Limiting
 // ---------------------------
+// Regular limiter for general API routes, skipping admin routes
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 100,
@@ -51,8 +57,22 @@ const limiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
+  skip: (req) => req.originalUrl.startsWith('/api/admin'),
 });
 app.use('/api', limiter);
+
+// Higher limit specifically for admin routes to prevent accidental lockouts during heavy admin operations
+const adminLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 500, // higher limit for admin actions
+  message: {
+    success: false,
+    message: "Too many admin requests from this IP, please try again after 15 minutes"
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/api/admin', adminLimiter);
 
 // ---------------------------
 // Body Parsers
@@ -85,6 +105,7 @@ app.use('/api/upload', uploadRoutes);
 app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/coupons', couponRoutes);
 app.use('/api/chatbot', chatbotRoutes);
+app.use('/api/shipping', shippingRoutes);
 
 // ---------------------------
 // Root Route

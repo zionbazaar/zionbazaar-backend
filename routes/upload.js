@@ -24,7 +24,7 @@ router.post('/', protect, authorize('admin'), upload.any(), async (req, res, nex
         const uploadPromises = imageFiles.map(file => {
             return new Promise((resolve, reject) => {
                 const uploadStream = cloudinary.uploader.upload_stream(
-                    { folder: "zionbazaar" },
+                    { folder: "zionbazaar", resource_type: "auto" },
                     (error, result) => {
                         if (error) return reject(error);
                         resolve({

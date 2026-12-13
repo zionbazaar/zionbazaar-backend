@@ -25,16 +25,43 @@ const orderSchema = new mongoose.Schema({
   },
   itemsPrice: { type: Number, required: true, default: 0 },
   shippingPrice: { type: Number, required: true, default: 0 },
+  shippingCharge: { type: Number, default: 0 },
   taxPrice: { type: Number, required: true, default: 0 },
   totalPrice: { type: Number, required: true, default: 0 },
-  orderStatus: { type: String, enum: ['Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'], default: 'Processing' },
+  orderStatus: { type: String, enum: ['Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'RTO'], default: 'Processing' },
   isPaid: { type: Boolean, default: false },
   paidAt: Date,
   isDelivered: { type: Boolean, default: false },
   deliveredAt: Date,
   trackingNumber: String,
   trackingProvider: String,
+  deliveryMode: { type: String, enum: ['standard', 'quick'], default: 'standard' },
+  courierId: { type: mongoose.Schema.Types.Mixed },
+  courierName: { type: String, default: '' },
+  estimatedDelivery: { type: String, default: '' },
+  shiprocketOrderId: { type: String, default: '' },
+  shipmentId: { type: String, default: '' },
+  awbCode: { type: String, default: '' },
+  trackingUrl: { type: String, default: '' },
+  pickupScheduled: { type: Boolean, default: false },
+  pickupScheduledDate: { type: String, default: '' },
+  shippingStatus: { type: String, default: 'Pending' },
+  shippingSyncStatus: { type: String, enum: ['SYNCED', 'PENDING_RETRY', 'FAILED'] },
+  shippingSyncError: { type: String, default: '' },
+  deliveryPincode: { type: String, default: '' },
+  deliveryLat: { type: Number },
+  deliveryLng: { type: Number },
+  trackingHistory: [{
+    status: { type: String },
+    activity: { type: String },
+    location: { type: String },
+    timestamp: { type: Date, default: Date.now }
+  }],
   orderNotes: String
 }, { timestamps: true });
+
+orderSchema.index({ awbCode: 1 });
+orderSchema.index({ shipmentId: 1 });
+orderSchema.index({ shiprocketOrderId: 1 });
 
 module.exports = mongoose.model('Order', orderSchema);

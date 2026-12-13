@@ -57,7 +57,9 @@ const limiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => req.originalUrl.startsWith('/api/admin'),
+  skip: (req) =>
+    req.originalUrl.startsWith('/api/admin') ||
+    req.originalUrl.startsWith('/api/shipping/webhook'),
 });
 app.use('/api', limiter);
 
@@ -106,6 +108,7 @@ app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/coupons', couponRoutes);
 app.use('/api/chatbot', chatbotRoutes);
 app.use('/api/shipping', shippingRoutes);
+app.use('/api/settings', settingsRoutes);
 
 // ---------------------------
 // Root Route

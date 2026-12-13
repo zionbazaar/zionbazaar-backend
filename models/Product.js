@@ -26,16 +26,39 @@ const productSchema = new mongoose.Schema({
   }],
   tags: [String],
   specialBadges: [String],
-  weight: { type: Number, default: 0.5 }, // in kg
+  weight: { type: Number, default: 0.5, min: 0 }, // in kg
+  length: { type: Number, default: 15, min: 0 }, // in cm
+  breadth: { type: Number, default: 15, min: 0 }, // in cm
+  height: { type: Number, default: 10, min: 0 }, // in cm
   dimensions: {
-    length: { type: Number, default: 10 }, // in cm
-    width: { type: Number, default: 10 },
+    length: { type: Number, default: 15 }, // in cm
+    width: { type: Number, default: 15 },
     height: { type: Number, default: 10 }
   },
   isFeatured: { type: Boolean, default: false },
   isActive: { type: Boolean, default: true },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
 }, { timestamps: true });
+
+// Keep top-level shipping specs and nested dimensions synchronized with safe defaults
+productSchema.pre('save', function (next) {
+  const safePositive = (val, fallback) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? num : fallback;
+  };
+
+  this.weight = safePositive(this.weight, 0.5);
+  this.length = safePositive(this.length ?? this.dimensions?.length, 15);
+  this.breadth = safePositive(this.breadth ?? this.dimensions?.width, 15);
+  this.height = safePositive(this.height ?? this.dimensions?.height, 10);
+
+  this.dimensions = {
+    length: this.length,
+    width: this.breadth,
+    height: this.height
+  };
+  next();
+});
 
 productSchema.index({ name: 'text', description: 'text', tags: 'text' });
 

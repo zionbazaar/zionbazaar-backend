@@ -58,10 +58,39 @@ exports.getProduct = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
+const normalizeProductShippingSpecs = (payload = {}, existing = null) => {
+  const safePositive = (val, fallback) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? num : fallback;
+  };
+
+  const weight = safePositive(payload.weight ?? existing?.weight, 0.5);
+  const length = safePositive(payload.length ?? payload.dimensions?.length ?? existing?.length ?? existing?.dimensions?.length, 15);
+  const breadth = safePositive(
+    payload.breadth ?? payload.width ?? payload.dimensions?.breadth ?? payload.dimensions?.width ?? existing?.breadth ?? existing?.dimensions?.width,
+    15
+  );
+  const height = safePositive(payload.height ?? payload.dimensions?.height ?? existing?.height ?? existing?.dimensions?.height, 10);
+
+  return {
+    ...payload,
+    weight,
+    length,
+    breadth,
+    height,
+    dimensions: {
+      length,
+      width: breadth,
+      height
+    }
+  };
+};
+
 exports.createProduct = async (req, res, next) => {
   try {
-    req.body.createdBy = req.user.id;
-    const product = await Product.create(req.body);
+    const normalizedBody = normalizeProductShippingSpecs(req.body);
+    normalizedBody.createdBy = req.user.id;
+    const product = await Product.create(normalizedBody);
     res.status(201).json({ success: true, message: 'Product created', product });
   } catch (error) { next(error); }
 };
@@ -70,7 +99,8 @@ exports.updateProduct = async (req, res, next) => {
   try {
     let product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
-    product = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const normalizedBody = normalizeProductShippingSpecs(req.body, product);
+    product = await Product.findByIdAndUpdate(req.params.id, normalizedBody, { new: true, runValidators: true });
     res.status(200).json({ success: true, message: 'Product updated', product });
   } catch (error) { next(error); }
 };

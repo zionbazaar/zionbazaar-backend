@@ -79,7 +79,16 @@ exports.updateOrderTracking = async (req, res, next) => {
 
         order.trackingNumber = trackingNumber;
         order.trackingProvider = trackingProvider;
+        order.awbCode = trackingNumber;
+        order.courierName = trackingProvider;
+        order.shippingStatus = 'In Transit';
         order.orderStatus = 'Shipped'; // Automatically update status to shipped
+        order.trackingHistory.push({
+            status: 'In Transit',
+            activity: `Manual tracking updated (${trackingProvider}: ${trackingNumber})`,
+            location: '',
+            timestamp: new Date()
+        });
 
         order = await order.save();
 

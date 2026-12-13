@@ -17,6 +17,12 @@ exports.protect = async (req, res, next) => {
     try {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       req.user = await User.findById(decoded.id);
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          message: 'User no longer exists'
+        });
+      }
       next();
     } catch (error) {
       return res.status(401).json({
@@ -24,6 +30,27 @@ exports.protect = async (req, res, next) => {
         message: 'Token is invalid or expired'
       });
     }
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Optional JWT attach (does not fail if unauthenticated)
+exports.optionalProtect = async (req, res, next) => {
+  try {
+    let token;
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+      token = req.headers.authorization.split(' ')[1];
+    }
+    if (token) {
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        req.user = await User.findById(decoded.id);
+      } catch (_) {
+        req.user = null;
+      }
+    }
+    next();
   } catch (error) {
     next(error);
   }

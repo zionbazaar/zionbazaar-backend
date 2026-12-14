@@ -57,11 +57,13 @@ const orderSchema = new mongoose.Schema({
     location: { type: String },
     timestamp: { type: Date, default: Date.now }
   }],
-  orderNotes: String
+  orderNotes: String,
+  idempotencyKey: { type: String, index: true, sparse: true }
 }, { timestamps: true });
 
 orderSchema.index({ awbCode: 1 });
 orderSchema.index({ shipmentId: 1 });
 orderSchema.index({ shiprocketOrderId: 1 });
+orderSchema.index({ user: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Order', orderSchema);

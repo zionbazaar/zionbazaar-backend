@@ -13,6 +13,53 @@ const createHttpError = (statusCode, message) => {
   return err;
 };
 
+function isVideoMediaUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  const cleanPath = trimmed.split(/[?#]/)[0];
+  if (/\.(mp4|webm|mov|m4v|ogg)$/i.test(cleanPath)) return true;
+  if (/\/video\/upload(?:\/|$)/i.test(cleanPath)) {
+    const isImageExtension = /\.(jpg|jpeg|png|webp|gif|avif|bmp|svg)$/i.test(cleanPath);
+    const hasImageFormatTransform = /(?:^|[/,])f_(?:jpg|jpeg|png|webp|gif|avif|bmp)(?:[,/]|$)/i.test(cleanPath);
+    if (!isImageExtension && !hasImageFormatTransform) return true;
+  }
+  return false;
+}
+
+function getCloudinaryVideoPosterUrl(url) {
+  if (!isVideoMediaUrl(url)) return null;
+  const match = url.trim().match(/^([^?#]+)(\?[^#]*)?(?:#.*)?$/);
+  if (!match) return null;
+  let pathPart = match[1];
+  const queryPart = match[2] || '';
+  if (!/\/video\/upload\//i.test(pathPart)) return null;
+  pathPart = pathPart.replace(/\/video\/upload\//i, '/video/upload/so_0,f_jpg/');
+  if (/\.(mp4|webm|mov|m4v|ogg)$/i.test(pathPart)) {
+    pathPart = pathPart.replace(/\.(mp4|webm|mov|m4v|ogg)$/i, '.jpg');
+  } else if (!/\.(jpg|jpeg|png|webp|gif|avif)$/i.test(pathPart)) {
+    pathPart = `${pathPart}.jpg`;
+  }
+  return `${pathPart}${queryPart}`;
+}
+
+function getPrimaryOrderItemImage(productDoc) {
+  const images = Array.isArray(productDoc?.images) ? productDoc.images : [];
+  const urls = images
+    .map((entry) => (typeof entry === 'string' ? entry.trim() : String(entry?.url || '').trim()))
+    .filter(Boolean);
+
+  const nonVideoUrl = urls.find((u) => !isVideoMediaUrl(u));
+  if (nonVideoUrl) return nonVideoUrl;
+
+  for (const u of urls) {
+    const poster = getCloudinaryVideoPosterUrl(u);
+    if (poster) return poster;
+  }
+
+  return '';
+}
+
 /**
  * Resolve and verify order/cart items strictly from MongoDB Product records.
  * Never trusts client-supplied unit prices, weights, or dimensions.
@@ -79,10 +126,7 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
       name: productDoc.name,
       quantity,
       price: unitPrice,
-      image:
-        Array.isArray(productDoc.images) && productDoc.images.length > 0
-          ? productDoc.images[0].url
-          : ''
+      image: getPrimaryOrderItemImage(productDoc)
     });
   }
 

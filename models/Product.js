@@ -37,6 +37,7 @@ const productSchema = new mongoose.Schema({
   },
   isFeatured: { type: Boolean, default: false },
   isActive: { type: Boolean, default: true },
+  isHidden: { type: Boolean, default: false },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
 }, { timestamps: true });
 

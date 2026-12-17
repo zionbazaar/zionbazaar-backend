@@ -59,10 +59,10 @@ exports.optionalProtect = async (req, res, next) => {
 // Authorize roles (e.g. 'admin')
 exports.authorize = (...roles) => {
   return (req, res, next) => {
-    if (!roles.includes(req.user.role)) {
+    if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
-        message: `User role '${req.user.role}' is not authorized`
+        message: `User role '${req.user?.role || 'unknown'}' is not authorized`
       });
     }
     next();

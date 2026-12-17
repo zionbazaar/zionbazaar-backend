@@ -1,20 +1,37 @@
+const mongoose = require('mongoose');
 const Cart = require('../models/Cart');
 const Product = require('../models/Product');
 
+const isVisibleProduct = (product) =>
+  Boolean(product && product.isHidden !== true && product.isActive !== false);
+
+const serializeVisibleCart = (cartDoc) => {
+  const cartObj = typeof cartDoc.toObject === 'function' ? cartDoc.toObject() : { ...cartDoc };
+  const visibleItems = (cartObj.items || []).filter((item) => isVisibleProduct(item?.product));
+  cartObj.items = visibleItems;
+  cartObj.totalAmount = Number(
+    visibleItems.reduce((total, item) => total + Number(item.price || 0) * Number(item.quantity || 0), 0).toFixed(2)
+  );
+  return cartObj;
+};
+
 exports.getCart = async (req, res, next) => {
   try {
-    let cart = await Cart.findOne({ user: req.user.id }).populate('items.product', 'name price images stock');
+    let cart = await Cart.findOne({ user: req.user.id }).populate(
+      'items.product',
+      'name price images stock isHidden isActive'
+    );
     if (!cart) {
-        cart = await Cart.create({ user: req.user.id, items: [] });
+      cart = await Cart.create({ user: req.user.id, items: [] });
     } else {
-        const originalItemCount = cart.items.length;
-        cart.items = cart.items.filter(item => item.product !== null);
-        if (cart.items.length < originalItemCount) {
-            cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
-            await cart.save();
-        }
+      const originalItemCount = cart.items.length;
+      cart.items = cart.items.filter(item => item.product !== null);
+      if (cart.items.length < originalItemCount) {
+        cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
+        await cart.save();
+      }
     }
-    res.json({ success: true, cart });
+    res.json({ success: true, cart: serializeVisibleCart(cart) });
   } catch (error) {
     next(error);
   }
@@ -23,8 +40,14 @@ exports.getCart = async (req, res, next) => {
 exports.addToCart = async (req, res, next) => {
   try {
     const { productId, quantity = 1 } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
     const product = await Product.findById(productId);
     if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
+    if (!isVisibleProduct(product)) {
+      return res.status(400).json({ success: false, message: 'This product is currently unavailable' });
+    }
     if (product.stock < quantity) return res.status(400).json({ success: false, message: 'Insufficient stock' });
 
     let cart = await Cart.findOne({ user: req.user.id });
@@ -36,8 +59,8 @@ exports.addToCart = async (req, res, next) => {
 
     cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
     await cart.save();
-    await cart.populate('items.product', 'name price images');
-    res.json({ success: true, message: 'Item added to cart', cart });
+    await cart.populate('items.product', 'name price images stock isHidden isActive');
+    res.json({ success: true, message: 'Item added to cart', cart: serializeVisibleCart(cart) });
   } catch (error) {
     next(error);
   }
@@ -54,13 +77,25 @@ exports.updateCartItem = async (req, res, next) => {
     const item = cart.items.find(i => i.product.toString() === productId);
     if (!item) return res.status(404).json({ success: false, message: 'Item not in cart' });
 
-    if (quantity <= 0) cart.items = cart.items.filter(i => i.product.toString() !== productId);
-    else item.quantity = quantity;
+    if (quantity <= 0) {
+      cart.items = cart.items.filter(i => i.product.toString() !== productId);
+    } else {
+      const product = mongoose.Types.ObjectId.isValid(productId)
+        ? await Product.findById(productId)
+        : null;
+      if (!isVisibleProduct(product)) {
+        return res.status(400).json({ success: false, message: 'This product is currently unavailable' });
+      }
+      if (product.stock < quantity) {
+        return res.status(400).json({ success: false, message: 'Insufficient stock' });
+      }
+      item.quantity = quantity;
+    }
 
     cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
     await cart.save();
-    await cart.populate('items.product', 'name price images');
-    res.json({ success: true, cart });
+    await cart.populate('items.product', 'name price images stock isHidden isActive');
+    res.json({ success: true, cart: serializeVisibleCart(cart) });
   } catch (error) {
     next(error);
   }

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Cart = require('../models/Cart');
 const Product = require('../models/Product');
 const Settings = require('../models/Settings');
@@ -93,6 +94,11 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
   }
 
   const productIds = Array.from(qtyByProductId.keys());
+  for (const id of productIds) {
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      throw createHttpError(400, `Invalid product ID: ${id}`);
+    }
+  }
   const products = await Product.find({ _id: { $in: productIds } });
   const productMap = new Map(products.map((p) => [p._id.toString(), p]));
 
@@ -104,8 +110,8 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
     if (!productDoc) {
       throw createHttpError(404, `Product not found: ${productId}`);
     }
-    if (productDoc.isActive === false) {
-      throw createHttpError(400, `${productDoc.name} is currently unavailable`);
+    if (productDoc.isHidden === true || productDoc.isActive === false) {
+      throw createHttpError(400, 'This product is currently unavailable');
     }
     if (checkStock && productDoc.stock < quantity) {
       throw createHttpError(

@@ -22,6 +22,7 @@ const productSchema = new mongoose.Schema({
     name: String,
     rating: { type: Number, min: 1, max: 5 },
     comment: String,
+    isHidden: { type: Boolean, default: false },
     createdAt: { type: Date, default: Date.now }
   }],
   tags: [String],

@@ -10,6 +10,8 @@ const {
   resolveVerifiedItems,
   computeShippingQuote
 } = require('../utils/shippingQuote');
+const { getCachedComplianceState } = require('../utils/productCompliance');
+const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
 
 /**
  * Constant-time string comparison for webhook secret verification.
@@ -54,10 +56,26 @@ exports.getShippingRates = async (req, res, next) => {
     });
 
     const std = quote.options.standard;
+    const complianceState = await getCachedComplianceState();
+    const rules = withSiteConfigDefaults(complianceState.siteConfig).checkoutRules || {};
+    const isCodMethod = String(paymentMethod || '').trim().toUpperCase() === 'COD';
+    const codFee =
+      isCodMethod && Number(rules.codFee || 0) > 0
+        ? Number(Number(rules.codFee).toFixed(2))
+        : 0;
 
     res.status(200).json({
       success: true,
       ...quote,
+      codFee,
+      checkoutRules: {
+        codEnabled: rules.codEnabled !== false,
+        onlineEnabled: rules.onlineEnabled !== false,
+        minOrderAmount: Number(rules.minOrderAmount || 0),
+        maxCodAmount: Number(rules.maxCodAmount || 0),
+        codFee: Number(rules.codFee || 0),
+        freeShippingThreshold: Number(rules.freeShippingThreshold || 0)
+      },
       // Backward-compatible top-level fields
       shippingPrice: std.shippingCharge,
       courier: std.courierName,

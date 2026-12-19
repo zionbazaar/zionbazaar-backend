@@ -18,14 +18,24 @@ const orderSchema = new mongoose.Schema({
     phone: String
   },
   paymentMethod: { type: String, required: true },
+  paymentStatus: {
+    type: String,
+    enum: ['pending', 'paid', 'captured', 'failed'],
+    default: 'pending'
+  },
   paymentInfo: {
     razorpay_order_id: String,
     razorpay_payment_id: String,
-    razorpay_signature: String
+    razorpay_signature: String,
+    status: String,
+    failureReason: String,
+    webhookEvent: String,
+    webhookProcessedAt: Date
   },
   itemsPrice: { type: Number, required: true, default: 0 },
   shippingPrice: { type: Number, required: true, default: 0 },
   shippingCharge: { type: Number, default: 0 },
+  codFee: { type: Number, default: 0 },
   taxPrice: { type: Number, required: true, default: 0 },
   totalPrice: { type: Number, required: true, default: 0 },
   orderStatus: { type: String, enum: ['Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'RTO'], default: 'Processing' },
@@ -64,6 +74,8 @@ const orderSchema = new mongoose.Schema({
 orderSchema.index({ awbCode: 1 });
 orderSchema.index({ shipmentId: 1 });
 orderSchema.index({ shiprocketOrderId: 1 });
+orderSchema.index({ 'paymentInfo.razorpay_order_id': 1 });
+orderSchema.index({ 'paymentInfo.razorpay_payment_id': 1 });
 orderSchema.index({ user: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Order', orderSchema);

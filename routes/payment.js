@@ -1,10 +1,17 @@
 const express = require('express');
 const router = express.Router();
-// Placeholder for future payment routes
-const { checkout, paymentVerification } = require('../controllers/paymentController');
+const { checkout, paymentVerification, razorpayWebhook } = require('../controllers/paymentController');
 const { protect } = require('../middleware/auth');
 
 router.post('/checkout', protect, checkout);
 router.post('/verification', protect, paymentVerification);
+router.post(
+  '/razorpay-webhook',
+  (req, res, next) => {
+    if (Buffer.isBuffer(req.body)) return next();
+    return express.raw({ type: 'application/json', limit: '1mb' })(req, res, next);
+  },
+  razorpayWebhook
+);
 
 module.exports = router;

@@ -23,6 +23,12 @@ exports.protect = async (req, res, next) => {
           message: 'User no longer exists'
         });
       }
+      if (req.user.isBlocked) {
+        return res.status(403).json({
+          success: false,
+          message: 'Your account has been restricted. Please contact support.'
+        });
+      }
       next();
     } catch (error) {
       return res.status(401).json({
@@ -45,7 +51,8 @@ exports.optionalProtect = async (req, res, next) => {
     if (token) {
       try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        req.user = await User.findById(decoded.id);
+        const user = await User.findById(decoded.id);
+        req.user = user && !user.isBlocked ? user : null;
       } catch (_) {
         req.user = null;
       }

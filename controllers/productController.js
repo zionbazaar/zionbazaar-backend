@@ -1,9 +1,32 @@
 const mongoose = require('mongoose');
 const Product = require('../models/Product');
+const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
+const { sanitizeHtml } = require('../utils/htmlSanitizer');
+const {
+  escapeRegex,
+  buildVisibilityProductFilter,
+  isProductAllowedByConfig,
+  isProductPubliclyVisible,
+  getCachedComplianceState
+} = require('../utils/productCompliance');
 
 const isVerifiedAdminRequest = (req) => Boolean(req.user && req.user.role === 'admin');
-const isPubliclyVisibleProduct = (product) =>
-  Boolean(product && product.isHidden !== true && product.isActive !== false);
+
+function recalculateProductRatings(product) {
+  const visibleReviews = (product?.reviews || []).filter((r) => r && r.isHidden !== true);
+  const count = visibleReviews.length;
+  const average = count > 0
+    ? Number(
+        (
+          visibleReviews.reduce((acc, item) => acc + Number(item.rating || 0), 0) / count
+        ).toFixed(2)
+      )
+    : 0;
+  product.ratings = { average, count };
+  return product.ratings;
+}
+
+exports.recalculateProductRatings = recalculateProductRatings;
 
 exports.getProducts = async (req, res, next) => {
   try {
@@ -14,6 +37,8 @@ exports.getProducts = async (req, res, next) => {
       search,
       sort,
       isFeatured,
+      featured,
+      home,
       includeHidden,
       page = 1,
       limit = 12
@@ -25,10 +50,66 @@ exports.getProducts = async (req, res, next) => {
 
     let query = canIncludeHidden
       ? {}
-      : { isActive: { $ne: false }, isHidden: { $ne: true } };
+      : await buildVisibilityProductFilter();
 
-    // Escape regex special characters helper
-    const escapeRegex = (string) => string.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+    const isExplicitFeaturedFlag =
+      ['true', '1'].includes(String(isFeatured || '').toLowerCase()) ||
+      ['true', '1'].includes(String(featured || '').toLowerCase()) ||
+      ['true', '1'].includes(String(home || '').toLowerCase());
+    const isHomeNewestQuery =
+      !req.query.page && sort === 'newest' && req.query.limit !== undefined;
+    const isFeaturedOrHomeCandidate =
+      !canIncludeHidden &&
+      !category &&
+      !search &&
+      !minPrice &&
+      !maxPrice &&
+      (isExplicitFeaturedFlag || isHomeNewestQuery);
+
+    if (isFeaturedOrHomeCandidate) {
+      const complianceState = await getCachedComplianceState();
+      const featuredConfig = withSiteConfigDefaults(complianceState.siteConfig).featuredConfig;
+
+      if (
+        featuredConfig.mode === 'manual' &&
+        Array.isArray(featuredConfig.pinnedProductIds) &&
+        featuredConfig.pinnedProductIds.length > 0
+      ) {
+        const seenIds = new Set();
+        const orderedPinnedIds = [];
+        for (const rawId of featuredConfig.pinnedProductIds) {
+          const idStr = String(rawId || '').trim();
+          if (mongoose.Types.ObjectId.isValid(idStr) && !seenIds.has(idStr)) {
+            seenIds.add(idStr);
+            orderedPinnedIds.push(idStr);
+          }
+        }
+
+        if (orderedPinnedIds.length > 0) {
+          const pinnedQuery = { ...query, _id: { $in: orderedPinnedIds } };
+          const matchingDocs = await Product.find(pinnedQuery).select('-reviews');
+          const byId = new Map(matchingDocs.map((doc) => [String(doc._id), doc]));
+          const orderedVisible = orderedPinnedIds
+            .map((id) => byId.get(id))
+            .filter((doc) => doc && isProductAllowedByConfig(doc, complianceState.siteConfig));
+
+          const configuredLimit = Math.max(1, Number(featuredConfig.limit || 8));
+          const requestedLimit =
+            req.query.limit !== undefined ? Math.max(1, Number(limit) || configuredLimit) : configuredLimit;
+          const effectiveLimit = Math.min(requestedLimit, configuredLimit);
+          const limited = orderedVisible.slice(0, effectiveLimit);
+
+          return res.status(200).json({
+            success: true,
+            count: limited.length,
+            total: limited.length,
+            pages: 1,
+            currentPage: 1,
+            products: limited
+          });
+        }
+      }
+    }
 
     if (category) {
         query.category = { $regex: escapeRegex(category), $options: 'i' };
@@ -82,10 +163,19 @@ exports.getProduct = async (req, res, next) => {
     }
     const product = await Product.findById(req.params.id).populate('reviews.user', 'name avatar');
     const isAdmin = isVerifiedAdminRequest(req);
-    if (!product || (!isAdmin && !isPubliclyVisibleProduct(product))) {
+    if (!product || (!isAdmin && !(await isProductPubliclyVisible(product)))) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
-    res.status(200).json({ success: true, product });
+
+    const wantsHiddenReviews = String(req.query?.includeHidden || '').toLowerCase() === 'true';
+    const includeHiddenReviews = isAdmin && wantsHiddenReviews;
+    const productObj = typeof product.toObject === 'function' ? product.toObject() : { ...product };
+    if (!includeHiddenReviews) {
+      productObj.reviews = (productObj.reviews || []).filter((r) => r && r.isHidden !== true);
+      recalculateProductRatings(productObj);
+    }
+
+    res.status(200).json({ success: true, product: productObj });
   } catch (error) { next(error); }
 };
 
@@ -207,19 +297,28 @@ exports.deleteProduct = async (req, res, next) => {
 
 exports.createProductReview = async (req, res, next) => {
     try {
+        if (req.user?.isBlocked) {
+            return res.status(403).json({ success: false, message: 'Your account has been restricted. Please contact support.' });
+        }
+
         const { rating, comment } = req.body;
+        const numericRating = Number(rating);
+        if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+            return res.status(400).json({ success: false, message: 'Rating must be between 1 and 5' });
+        }
+
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
             return res.status(404).json({ success: false, message: 'Product not found' });
         }
         const product = await Product.findById(req.params.id);
 
-        if (!product || (!isVerifiedAdminRequest(req) && !isPubliclyVisibleProduct(product))) {
+        if (!product || (!isVerifiedAdminRequest(req) && !(await isProductPubliclyVisible(product)))) {
             return res.status(404).json({ success: false, message: 'Product not found' });
         }
 
         // Check if user has already reviewed
         const alreadyReviewed = product.reviews.find(
-            review => review.user.toString() === req.user._id.toString()
+            review => review.user && review.user.toString() === req.user._id.toString()
         );
 
         if (alreadyReviewed) {
@@ -229,15 +328,13 @@ exports.createProductReview = async (req, res, next) => {
         const review = {
             user: req.user._id,
             name: req.user.name,
-            rating: Number(rating),
-            comment,
+            rating: numericRating,
+            comment: sanitizeHtml(String(comment || '')),
+            isHidden: false,
         };
 
         product.reviews.push(review);
-
-        product.ratings.count = product.reviews.length;
-        product.ratings.average =
-            product.reviews.reduce((acc, item) => item.rating + acc, 0) / product.reviews.length;
+        recalculateProductRatings(product);
 
         await product.save();
 

@@ -9,6 +9,10 @@ const {
   sendOrderConfirmationEmail,
   dispatchOrderToShiprocket
 } = require('../utils/orderFulfillment');
+const {
+  normalizeCheckoutMethod,
+  enforceCheckoutPolicy
+} = require('../utils/checkoutPolicy');
 
 const DUPLICATE_ORDER_WINDOW_MS = 15000;
 const activeUserOrderLocks = new Map();
@@ -119,13 +123,17 @@ exports.createOrder = async (req, res, next) => {
       idempotencyKey
     } = req.body;
 
+    const normalizedMethod = normalizeCheckoutMethod(paymentMethod);
+    await enforceCheckoutPolicy({
+      user: req.user,
+      paymentMethod: normalizedMethod
+    });
+
     const addressErr = validateShippingAddress(shippingAddress);
     if (addressErr) {
       return res.status(400).json({ success: false, message: addressErr });
     }
 
-    const normalizedMethod =
-      String(paymentMethod || 'COD').toUpperCase() === 'RAZORPAY' ? 'RAZORPAY' : 'COD';
     const pincode = String(deliveryPincode || shippingAddress.zipCode).trim();
     const normalizedPhone = String(shippingAddress.phone || '').trim();
     const normalizedIdempotencyKey =
@@ -168,6 +176,13 @@ exports.createOrder = async (req, res, next) => {
         { checkStock: true }
       );
 
+      // Enforce checkout rules (minOrderAmount, maxCodAmount) and authoritative COD fee
+      const { codFee } = await enforceCheckoutPolicy({
+        user: req.user,
+        paymentMethod: normalizedMethod,
+        itemsPrice
+      });
+
       // 2. Enforce 15-second duplicate order guard before shipping rate lookup & persistence
       const preQuoteDuplicate = await findDuplicateWithinWindow(verifiedItems, itemsPrice);
       if (preQuoteDuplicate) {
@@ -194,7 +209,7 @@ exports.createOrder = async (req, res, next) => {
       }
 
       const shippingCharge = Number(selectedOption.shippingCharge || 0);
-      const totalPrice = Number((itemsPrice + shippingCharge).toFixed(2));
+      const totalPrice = Number((itemsPrice + shippingCharge + codFee).toFixed(2));
 
       const order = await Order.create({
         user: req.user.id,
@@ -218,6 +233,7 @@ exports.createOrder = async (req, res, next) => {
         itemsPrice,
         shippingPrice: shippingCharge,
         shippingCharge,
+        codFee,
         taxPrice: 0,
         totalPrice,
         deliveryMode: selectedOption.mode,

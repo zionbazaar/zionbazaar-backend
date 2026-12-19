@@ -3,6 +3,10 @@ const Cart = require('../models/Cart');
 const Product = require('../models/Product');
 const Settings = require('../models/Settings');
 const {
+  getCachedComplianceState,
+  isProductAllowedByConfig
+} = require('./productCompliance');
+const {
   calculatePackageSpecsFromItems,
   getStandardServiceability,
   getHyperlocalServiceability
@@ -101,6 +105,7 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
   }
   const products = await Product.find({ _id: { $in: productIds } });
   const productMap = new Map(products.map((p) => [p._id.toString(), p]));
+  const complianceState = await getCachedComplianceState();
 
   const verifiedItems = [];
   let itemsPrice = 0;
@@ -110,7 +115,7 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
     if (!productDoc) {
       throw createHttpError(404, `Product not found: ${productId}`);
     }
-    if (productDoc.isHidden === true || productDoc.isActive === false) {
+    if (!isProductAllowedByConfig(productDoc, complianceState.siteConfig)) {
       throw createHttpError(400, 'This product is currently unavailable');
     }
     if (checkStock && productDoc.stock < quantity) {

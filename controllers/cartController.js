@@ -1,25 +1,58 @@
 const mongoose = require('mongoose');
 const Cart = require('../models/Cart');
 const Product = require('../models/Product');
+const {
+  getCachedComplianceState,
+  isProductAllowedByConfig,
+  isProductPubliclyVisible
+} = require('../utils/productCompliance');
 
-const isVisibleProduct = (product) =>
-  Boolean(product && product.isHidden !== true && product.isActive !== false);
+const CART_PRODUCT_SELECT = 'name price images stock isHidden isActive category brand tags description';
 
-const serializeVisibleCart = (cartDoc) => {
+function rejectIfUserBlocked(req, res) {
+  if (req.user?.isBlocked) {
+    res.status(403).json({
+      success: false,
+      message: 'Your account has been restricted. Please contact support.'
+    });
+    return true;
+  }
+  return false;
+}
+
+function serializeVisibleCart(cartDoc, siteConfig) {
   const cartObj = typeof cartDoc.toObject === 'function' ? cartDoc.toObject() : { ...cartDoc };
-  const visibleItems = (cartObj.items || []).filter((item) => isVisibleProduct(item?.product));
+  const visibleItems = (cartObj.items || [])
+    .filter((item) => isProductAllowedByConfig(item?.product, siteConfig))
+    .map((item) => ({
+      ...item,
+      product: item.product
+        ? {
+            _id: item.product._id,
+            name: item.product.name,
+            price: item.product.price,
+            images: item.product.images,
+            stock: item.product.stock,
+            isHidden: item.product.isHidden,
+            isActive: item.product.isActive
+          }
+        : item.product
+    }));
+
   cartObj.items = visibleItems;
   cartObj.totalAmount = Number(
-    visibleItems.reduce((total, item) => total + Number(item.price || 0) * Number(item.quantity || 0), 0).toFixed(2)
+    visibleItems
+      .reduce((total, item) => total + Number(item.price || 0) * Number(item.quantity || 0), 0)
+      .toFixed(2)
   );
   return cartObj;
-};
+}
 
 exports.getCart = async (req, res, next) => {
   try {
     let cart = await Cart.findOne({ user: req.user.id }).populate(
       'items.product',
-      'name price images stock isHidden isActive'
+      CART_PRODUCT_SELECT
     );
     if (!cart) {
       cart = await Cart.create({ user: req.user.id, items: [] });
@@ -31,7 +64,8 @@ exports.getCart = async (req, res, next) => {
         await cart.save();
       }
     }
-    res.json({ success: true, cart: serializeVisibleCart(cart) });
+    const complianceState = await getCachedComplianceState();
+    res.json({ success: true, cart: serializeVisibleCart(cart, complianceState.siteConfig) });
   } catch (error) {
     next(error);
   }
@@ -39,13 +73,14 @@ exports.getCart = async (req, res, next) => {
 
 exports.addToCart = async (req, res, next) => {
   try {
+    if (rejectIfUserBlocked(req, res)) return;
     const { productId, quantity = 1 } = req.body;
     if (!mongoose.Types.ObjectId.isValid(productId)) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
     const product = await Product.findById(productId);
     if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
-    if (!isVisibleProduct(product)) {
+    if (!(await isProductPubliclyVisible(product))) {
       return res.status(400).json({ success: false, message: 'This product is currently unavailable' });
     }
     if (product.stock < quantity) return res.status(400).json({ success: false, message: 'Insufficient stock' });
@@ -59,8 +94,13 @@ exports.addToCart = async (req, res, next) => {
 
     cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
     await cart.save();
-    await cart.populate('items.product', 'name price images stock isHidden isActive');
-    res.json({ success: true, message: 'Item added to cart', cart: serializeVisibleCart(cart) });
+    await cart.populate('items.product', CART_PRODUCT_SELECT);
+    const complianceState = await getCachedComplianceState();
+    res.json({
+      success: true,
+      message: 'Item added to cart',
+      cart: serializeVisibleCart(cart, complianceState.siteConfig)
+    });
   } catch (error) {
     next(error);
   }
@@ -68,6 +108,7 @@ exports.addToCart = async (req, res, next) => {
 
 exports.updateCartItem = async (req, res, next) => {
   try {
+    if (rejectIfUserBlocked(req, res)) return;
     const { quantity } = req.body;
     const { productId } = req.params;
 
@@ -83,7 +124,7 @@ exports.updateCartItem = async (req, res, next) => {
       const product = mongoose.Types.ObjectId.isValid(productId)
         ? await Product.findById(productId)
         : null;
-      if (!isVisibleProduct(product)) {
+      if (!(await isProductPubliclyVisible(product))) {
         return res.status(400).json({ success: false, message: 'This product is currently unavailable' });
       }
       if (product.stock < quantity) {
@@ -94,8 +135,9 @@ exports.updateCartItem = async (req, res, next) => {
 
     cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
     await cart.save();
-    await cart.populate('items.product', 'name price images stock isHidden isActive');
-    res.json({ success: true, cart: serializeVisibleCart(cart) });
+    await cart.populate('items.product', CART_PRODUCT_SELECT);
+    const complianceState = await getCachedComplianceState();
+    res.json({ success: true, cart: serializeVisibleCart(cart, complianceState.siteConfig) });
   } catch (error) {
     next(error);
   }
@@ -103,12 +145,19 @@ exports.updateCartItem = async (req, res, next) => {
 
 exports.removeFromCart = async (req, res, next) => {
   try {
+    if (rejectIfUserBlocked(req, res)) return;
     const cart = await Cart.findOne({ user: req.user.id });
     if (!cart) return res.status(404).json({ success: false, message: 'Cart not found' });
     cart.items = cart.items.filter(item => item.product.toString() !== req.params.productId);
     cart.totalAmount = cart.items.reduce((total, item) => total + (item.price * item.quantity), 0);
     await cart.save();
-    res.json({ success: true, message: 'Item removed from cart', cart });
+    await cart.populate('items.product', CART_PRODUCT_SELECT);
+    const complianceState = await getCachedComplianceState();
+    res.json({
+      success: true,
+      message: 'Item removed from cart',
+      cart: serializeVisibleCart(cart, complianceState.siteConfig)
+    });
   } catch (error) {
     next(error);
   }
@@ -116,6 +165,7 @@ exports.removeFromCart = async (req, res, next) => {
 
 exports.clearCart = async (req, res, next) => {
   try {
+    if (rejectIfUserBlocked(req, res)) return;
     const cart = await Cart.findOne({ user: req.user.id });
     if (cart) {
       cart.items = [];

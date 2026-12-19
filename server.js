@@ -24,6 +24,10 @@ const couponRoutes = require("./routes/coupon");
 const chatbotRoutes = require("./routes/chatbot");
 const shippingRoutes = require("./routes/shipping");
 const settingsRoutes = require("./routes/settings");
+const storefrontRoutes = require("./routes/storefront");
+const blogRoutes = require("./routes/blogs");
+const bannerRoutes = require("./routes/banners");
+const faqRoutes = require("./routes/faqs");
 
 // Import Error Handler
 const errorHandler = require("./middleware/errorHandler");
@@ -60,7 +64,8 @@ const limiter = rateLimit({
   legacyHeaders: false,
   skip: (req) =>
     req.originalUrl.startsWith("/api/admin") ||
-    req.originalUrl.startsWith("/api/shipping/webhook"),
+    req.originalUrl.startsWith("/api/shipping/webhook") ||
+    req.originalUrl.startsWith("/api/payment/razorpay-webhook"),
 });
 app.use("/api", limiter);
 
@@ -81,8 +86,31 @@ app.use("/api/admin", adminLimiter);
 // ---------------------------
 // Body Parsers
 // ---------------------------
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// Preserve exact raw request body for Razorpay HMAC webhook signature verification
+app.use(
+  "/api/payment/razorpay-webhook",
+  express.raw({ type: "application/json", limit: "1mb" })
+);
+const jsonBodyParser = express.json();
+const urlencodedBodyParser = express.urlencoded({ extended: true });
+app.use((req, res, next) => {
+  if (
+    req.originalUrl.startsWith("/api/payment/razorpay-webhook") ||
+    Buffer.isBuffer(req.body)
+  ) {
+    return next();
+  }
+  return jsonBodyParser(req, res, next);
+});
+app.use((req, res, next) => {
+  if (
+    req.originalUrl.startsWith("/api/payment/razorpay-webhook") ||
+    Buffer.isBuffer(req.body)
+  ) {
+    return next();
+  }
+  return urlencodedBodyParser(req, res, next);
+});
 
 // ---------------------------
 // Logging
@@ -111,6 +139,10 @@ app.use("/api/coupons", couponRoutes);
 app.use("/api/chatbot", chatbotRoutes);
 app.use("/api/shipping", shippingRoutes);
 app.use("/api/settings", settingsRoutes);
+app.use("/api/storefront", storefrontRoutes);
+app.use("/api/blogs", blogRoutes);
+app.use("/api/banners", bannerRoutes);
+app.use("/api/faqs", faqRoutes);
 
 // ---------------------------
 // Root Route

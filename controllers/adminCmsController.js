@@ -340,6 +340,9 @@ exports.getCmsOverview = async (req, res, next) => {
       popupActive: isPopupOfferActive(siteConfig.popupOffer, now),
       flashSaleActive: isFlashSaleActive(siteConfig.flashSale, now),
       maintenanceEnabled: Boolean(siteConfig.maintenanceMode?.enabled),
+      rewardAdVisible: Boolean(siteConfig.rewardAdBanner?.isVisible !== false),
+      rewardAdShowOnWeb: Boolean(siteConfig.rewardAdBanner?.showOnWeb !== false),
+      rewardAdShowOnApp: Boolean(siteConfig.rewardAdBanner?.showOnApp !== false),
       totalFaqs,
       visibleFaqs,
       hiddenFaqs,
@@ -1262,11 +1265,22 @@ exports.showAllStorefront = async (req, res, next) => {
       }
     }
 
+    const currentRewardBanner = withSiteConfigDefaults(siteConfig).rewardAdBanner;
+    const restoredRewardAdBanner =
+      currentRewardBanner.isVisible !== true ||
+      currentRewardBanner.showOnWeb !== true ||
+      currentRewardBanner.showOnApp !== true;
+    currentRewardBanner.isVisible = true;
+    currentRewardBanner.showOnWeb = true;
+    currentRewardBanner.showOnApp = true;
+    siteConfig.rewardAdBanner = currentRewardBanner;
+
     bumpConfigVersion(siteConfig);
     siteConfig.markModified('navTree');
     siteConfig.markModified('homeSections');
     siteConfig.markModified('trustBadges');
     siteConfig.markModified('blockedKeywords');
+    siteConfig.markModified('rewardAdBanner');
 
     const [bannerResult, blogResult] = await Promise.all([
       Banner.updateMany({}, { $set: { isVisible: true } }),
@@ -1282,7 +1296,7 @@ exports.showAllStorefront = async (req, res, next) => {
       action: 'show_all',
       module: 'compliance',
       targetKey: 'showAll',
-      summary: `Restored full original store visibility (nav=${restoredNavCount}, keywordsDisabled=${disabledKeywordsCount}, banners=${bannerResult?.modifiedCount || 0})`
+      summary: `Restored full original store visibility (nav=${restoredNavCount}, keywordsDisabled=${disabledKeywordsCount}, banners=${bannerResult?.modifiedCount || 0}, rewardAd=${restoredRewardAdBanner})`
     });
 
     res.status(200).json({
@@ -1294,9 +1308,10 @@ exports.showAllStorefront = async (req, res, next) => {
         restoredTrustBadges: restoredBadgesCount,
         disabledBlockedKeywords: disabledKeywordsCount,
         restoredBanners: bannerResult?.modifiedCount || 0,
-        restoredBlogs: blogResult?.modifiedCount || 0
+        restoredBlogs: blogResult?.modifiedCount || 0,
+        restoredRewardAdBanner
       },
-      siteConfig
+      siteConfig: withSiteConfigDefaults(siteConfig)
     });
   } catch (error) {
     next(error);

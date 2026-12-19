@@ -21,6 +21,7 @@ const {
   isSafeUrl,
   isSafeCssColor,
   sanitizeHtml,
+  stripHtmlTags,
   slugify
 } = require('../utils/htmlSanitizer');
 const {
@@ -554,6 +555,103 @@ exports.updateAppBanner = async (req, res, next) => {
       message: 'App banner updated',
       appBanner: siteConfig.appBanner,
       siteConfig
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @route   PATCH /api/admin/cms/reward-ad
+exports.updateRewardAdBanner = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const siteConfig = await ensureSiteConfigSeeded();
+    const current = withSiteConfigDefaults(siteConfig).rewardAdBanner;
+
+    if (body.isVisible !== undefined) {
+      current.isVisible = parseBooleanInput(body.isVisible, current.isVisible);
+    }
+    if (body.showOnWeb !== undefined) {
+      current.showOnWeb = parseBooleanInput(body.showOnWeb, current.showOnWeb);
+    }
+    if (body.showOnApp !== undefined) {
+      current.showOnApp = parseBooleanInput(body.showOnApp, current.showOnApp);
+    }
+    if (body.badgeText !== undefined) {
+      current.badgeText = stripHtmlTags(body.badgeText).slice(0, 60);
+    }
+    if (body.title !== undefined) {
+      current.title = stripHtmlTags(body.title).slice(0, 120);
+    }
+    if (body.subtitle !== undefined) {
+      current.subtitle = stripHtmlTags(body.subtitle).slice(0, 240);
+    }
+    if (body.buttonText !== undefined) {
+      current.buttonText = stripHtmlTags(body.buttonText).slice(0, 80);
+    }
+
+    siteConfig.rewardAdBanner = current;
+    await saveSiteConfigSection(siteConfig, 'rewardAdBanner', req, {
+      action: 'update',
+      module: 'reward_ad',
+      targetKey: 'rewardAdBanner',
+      summary: `Updated reward ad card (visible=${current.isVisible}, web=${current.showOnWeb}, app=${current.showOnApp})`
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Reward card settings saved',
+      rewardAdBanner: siteConfig.rewardAdBanner,
+      siteConfig: withSiteConfigDefaults(siteConfig)
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @route   PATCH /api/admin/cms/spec-defaults
+exports.updateSpecDefaults = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const siteConfig = await ensureSiteConfigSeeded();
+    const current = withSiteConfigDefaults(siteConfig).specDefaults;
+
+    if (body.defaultInitialSpecRows !== undefined) {
+      const parsed = Number(body.defaultInitialSpecRows);
+      if (!Number.isFinite(parsed)) {
+        return res.status(400).json({
+          success: false,
+          message: 'defaultInitialSpecRows must be a valid number'
+        });
+      }
+      current.defaultInitialSpecRows = Math.max(4, Math.min(30, Math.round(parsed)));
+    }
+    if (body.globalShowSpecSearch !== undefined) {
+      current.globalShowSpecSearch = parseBooleanInput(
+        body.globalShowSpecSearch,
+        current.globalShowSpecSearch
+      );
+    }
+    if (body.globalShowOriginBadge !== undefined) {
+      current.globalShowOriginBadge = parseBooleanInput(
+        body.globalShowOriginBadge,
+        current.globalShowOriginBadge
+      );
+    }
+
+    siteConfig.specDefaults = current;
+    await saveSiteConfigSection(siteConfig, 'specDefaults', req, {
+      action: 'update',
+      module: 'spec_defaults',
+      targetKey: 'specDefaults',
+      summary: `Updated global spec defaults (rows=${current.defaultInitialSpecRows}, search=${current.globalShowSpecSearch}, origin=${current.globalShowOriginBadge})`
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Global specification defaults updated',
+      specDefaults: siteConfig.specDefaults,
+      siteConfig: withSiteConfigDefaults(siteConfig)
     });
   } catch (error) {
     next(error);
@@ -1281,6 +1379,8 @@ exports.exportCmsConfig = async (req, res, next) => {
       featuredConfig: normalizedSiteConfig.featuredConfig || {},
       seoMeta: normalizedSiteConfig.seoMeta || {},
       appBanner: normalizedSiteConfig.appBanner || {},
+      rewardAdBanner: normalizedSiteConfig.rewardAdBanner || {},
+      specDefaults: normalizedSiteConfig.specDefaults || {},
       configVersion: Number(normalizedSiteConfig.configVersion || 1),
       updatedAt: normalizedSiteConfig.updatedAt || null
     };

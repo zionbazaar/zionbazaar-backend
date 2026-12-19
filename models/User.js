@@ -15,19 +15,31 @@ const userSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
       match: [
-        /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/,
+        /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/,
         'Please add a valid email',
       ],
     },
     password: {
       type: String,
-      required: [true, 'Password is required'],
+      required: [
+        function () {
+          return !this.googleId;
+        },
+        'Password is required',
+      ],
       minlength: 6,
       select: false, // Don't send back password on queries by default
     },
     phone: {
-        type: String,
-        required: [true, 'Phone number is required'],
+      type: String,
+      required: [
+        function () {
+          return !this.googleId;
+        },
+        'Phone number is required',
+      ],
+      default: '',
+      trim: true,
     },
     role: {
       type: String,
@@ -43,13 +55,63 @@ const userSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    googleId: {
+      type: String,
+      sparse: true,
+      index: true,
+    },
+    authProvider: {
+      type: String,
+      enum: ['local', 'google', 'both'],
+      default: 'local',
+    },
+    avatar: {
+      type: String,
+      default: '',
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
+    resetOtpHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    resetOtpExpires: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    resetOtpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    resetOtpLastSentAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
   },
   { timestamps: true }
 );
 
+function stripSensitiveUserFields(_doc, ret) {
+  if (!ret || typeof ret !== 'object') return ret;
+  delete ret.password;
+  delete ret.resetOtpHash;
+  delete ret.resetOtpExpires;
+  delete ret.resetOtpAttempts;
+  delete ret.resetOtpLastSentAt;
+  return ret;
+}
+
+userSchema.set('toJSON', { transform: stripSensitiveUserFields });
+
 // Encrypt password using bcrypt
 userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) {
+  if (!this.isModified('password') || !this.password) {
     return next();
   }
   const salt = await bcrypt.genSalt(10);
@@ -59,6 +121,9 @@ userSchema.pre('save', async function (next) {
 
 // Match user entered password to hashed password in database
 userSchema.methods.comparePassword = async function (enteredPassword) {
+  if (!this.password || !enteredPassword) {
+    return false;
+  }
   return await bcrypt.compare(enteredPassword, this.password);
 };
 

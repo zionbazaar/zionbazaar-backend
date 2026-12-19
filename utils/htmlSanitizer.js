@@ -153,6 +153,12 @@ function sanitizeHtml(input) {
   return cleaned.trim();
 }
 
+function stripHtmlTags(input) {
+  if (input === undefined || input === null) return '';
+  const safe = sanitizeHtml(String(input));
+  return safe.replace(/<[^>]*>/g, '').trim();
+}
+
 function slugify(value) {
   return String(value || '')
     .toLowerCase()
@@ -166,5 +172,6 @@ module.exports = {
   isSafeUrl,
   isSafeCssColor,
   sanitizeHtml,
+  stripHtmlTags,
   slugify
 };

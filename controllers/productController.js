@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const Product = require('../models/Product');
 const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
 const { sanitizeHtml } = require('../utils/htmlSanitizer');
+const { sanitizeProductSpecFields } = require('../utils/productSpecs');
 const {
   escapeRegex,
   buildVisibilityProductFilter,
@@ -210,6 +211,7 @@ const normalizeProductShippingSpecs = (payload = {}, existing = null) => {
 exports.createProduct = async (req, res, next) => {
   try {
     const normalizedBody = normalizeProductShippingSpecs(req.body);
+    Object.assign(normalizedBody, sanitizeProductSpecFields(req.body, null));
     normalizedBody.createdBy = req.user.id;
     normalizedBody.isHidden = typeof req.body?.isHidden === 'boolean' ? req.body.isHidden : false;
     const product = await Product.create(normalizedBody);
@@ -225,6 +227,7 @@ exports.updateProduct = async (req, res, next) => {
     let product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
     const normalizedBody = normalizeProductShippingSpecs(req.body, product);
+    Object.assign(normalizedBody, sanitizeProductSpecFields(req.body, product));
     // Never overwrite existing isHidden state when omitted from the edit form
     if (typeof req.body?.isHidden === 'boolean') {
       normalizedBody.isHidden = req.body.isHidden;

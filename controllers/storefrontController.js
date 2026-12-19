@@ -222,6 +222,20 @@ function buildPublicStorefrontPayload(siteConfig, banners = [], now = new Date()
         }
       : { isVisible: false };
 
+  const rawRewardBanner = normalized.rewardAdBanner || {};
+  const rewardAdBanner =
+    rawRewardBanner.isVisible === true
+      ? {
+          isVisible: true,
+          badgeText: rawRewardBanner.badgeText || '',
+          title: rawRewardBanner.title || '',
+          subtitle: rawRewardBanner.subtitle || '',
+          buttonText: rawRewardBanner.buttonText || 'Watch Ad & Unlock Special Coupon',
+          showOnWeb: rawRewardBanner.showOnWeb !== false,
+          showOnApp: rawRewardBanner.showOnApp !== false
+        }
+      : { isVisible: false };
+
   const rawPopup = normalized.popupOffer || {};
   const popupOffer = isPopupOfferActive(rawPopup, now)
     ? {
@@ -265,6 +279,16 @@ function buildPublicStorefrontPayload(siteConfig, banners = [], now = new Date()
     limit: Number(rawFeatured.limit || 8)
   };
 
+  const rawSpecDefaults = normalized.specDefaults || {};
+  const parsedSpecRows = Number(rawSpecDefaults.defaultInitialSpecRows);
+  const specDefaults = {
+    defaultInitialSpecRows: Number.isFinite(parsedSpecRows)
+      ? Math.max(4, Math.min(30, Math.round(parsedSpecRows)))
+      : 8,
+    globalShowSpecSearch: rawSpecDefaults.globalShowSpecSearch !== false,
+    globalShowOriginBadge: rawSpecDefaults.globalShowOriginBadge !== false
+  };
+
   return {
     navTree: pruneVisibleNavTree(normalized.navTree || []),
     homeSections: visibleSections,
@@ -277,6 +301,8 @@ function buildPublicStorefrontPayload(siteConfig, banners = [], now = new Date()
     trustBadges,
     seoMeta,
     appBanner,
+    rewardAdBanner,
+    specDefaults,
     popupOffer,
     flashSale,
     featuredConfig,

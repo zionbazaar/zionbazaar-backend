@@ -370,8 +370,8 @@ function getDefaultHomeSections() {
     { key: 'featured_products', label: 'Featured Products', order: 4, isVisible: true },
     { key: 'offer_banners', label: 'Offer & Promo Banners', order: 5, isVisible: true },
     { key: 'deals_section', label: 'Deals Section', order: 6, isVisible: true },
-    { key: 'blog_section', label: 'Blog Section', order: 7, isVisible: true },
-    { key: 'footer_trust_badges', label: 'Trust Badges', order: 8, isVisible: true }
+    { key: 'footer_trust_badges', label: 'Trust Badges', order: 7, isVisible: true },
+    { key: 'blog_section', label: 'Blog Section', order: 8, isVisible: true }
   ];
 }
 
@@ -567,6 +567,26 @@ function getDefaultAppBanner() {
   };
 }
 
+function getDefaultRewardAdBanner() {
+  return {
+    isVisible: true,
+    badgeText: 'BONUS REWARD',
+    title: 'Unlock an Instant Coupon',
+    subtitle: 'Watch a quick sponsor clip and claim your discount code.',
+    buttonText: 'Watch Ad & Unlock Special Coupon',
+    showOnWeb: true,
+    showOnApp: true
+  };
+}
+
+function getDefaultSpecDefaults() {
+  return {
+    defaultInitialSpecRows: 8,
+    globalShowSpecSearch: true,
+    globalShowOriginBadge: true
+  };
+}
+
 function getDefaultSiteConfigDoc() {
   return {
     key: 'default',
@@ -594,6 +614,8 @@ function getDefaultSiteConfigDoc() {
     featuredConfig: getDefaultFeaturedConfig(),
     seoMeta: getDefaultSeoMeta(),
     appBanner: getDefaultAppBanner(),
+    rewardAdBanner: getDefaultRewardAdBanner(),
+    specDefaults: getDefaultSpecDefaults(),
     configVersion: 1
   };
 }
@@ -645,6 +667,14 @@ function withSiteConfigDefaults(rawConfig = {}) {
     appBanner: {
       ...getDefaultAppBanner(),
       ...(src.appBanner && typeof src.appBanner === 'object' ? src.appBanner : {})
+    },
+    rewardAdBanner: {
+      ...getDefaultRewardAdBanner(),
+      ...(src.rewardAdBanner && typeof src.rewardAdBanner === 'object' ? src.rewardAdBanner : {})
+    },
+    specDefaults: {
+      ...getDefaultSpecDefaults(),
+      ...(src.specDefaults && typeof src.specDefaults === 'object' ? src.specDefaults : {})
     }
   };
 }
@@ -883,6 +913,7 @@ module.exports = {
   getDefaultFeaturedConfig,
   getDefaultSeoMeta,
   getDefaultAppBanner,
+  getDefaultRewardAdBanner,
   getDefaultSiteConfigDoc,
   withSiteConfigDefaults,
   getDefaultBanners,

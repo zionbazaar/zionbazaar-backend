@@ -18,6 +18,7 @@ router.route('/')
 router.route('/:id')
   .get(optionalProtect, getProduct)
   .put(protect, authorize('admin'), updateProduct)
+  .patch(protect, authorize('admin'), updateProduct)
   .delete(protect, authorize('admin'), deleteProduct);
 
 router.patch('/:id/visibility', protect, authorize('admin'), updateProductVisibility);

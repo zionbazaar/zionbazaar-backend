@@ -201,6 +201,20 @@ const siteConfigSchema = new mongoose.Schema(
       playStoreUrl: { type: String, default: '', trim: true },
       minVersionNote: { type: String, default: '', trim: true }
     },
+    rewardAdBanner: {
+      isVisible: { type: Boolean, default: true },
+      badgeText: { type: String, default: 'BONUS REWARD', trim: true },
+      title: { type: String, default: 'Unlock an Instant Coupon', trim: true },
+      subtitle: { type: String, default: 'Watch a quick sponsor clip and claim your discount code.', trim: true },
+      buttonText: { type: String, default: 'Watch Ad & Unlock Special Coupon', trim: true },
+      showOnWeb: { type: Boolean, default: true },
+      showOnApp: { type: Boolean, default: true }
+    },
+    specDefaults: {
+      defaultInitialSpecRows: { type: Number, default: 8, min: 4, max: 30 },
+      globalShowSpecSearch: { type: Boolean, default: true },
+      globalShowOriginBadge: { type: Boolean, default: true }
+    },
     configVersion: { type: Number, default: 1 }
   },
   { timestamps: true }

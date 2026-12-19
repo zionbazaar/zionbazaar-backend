@@ -36,6 +36,8 @@ const {
   updateFeaturedConfig,
   updateSeoMeta,
   updateAppBanner,
+  updateRewardAdBanner,
+  updateSpecDefaults,
   getAdminFaqs,
   createFaq,
   updateFaq,
@@ -74,6 +76,8 @@ router.patch('/trust-badges', updateTrustBadges);
 router.patch('/featured', updateFeaturedConfig);
 router.patch('/seo', updateSeoMeta);
 router.patch('/app-banner', updateAppBanner);
+router.patch('/reward-ad', updateRewardAdBanner);
+router.patch('/spec-defaults', updateSpecDefaults);
 
 router.patch('/keyword', updateKeyword);
 router.post('/keyword', createKeyword);

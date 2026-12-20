@@ -30,6 +30,7 @@ const storefrontRoutes = require("./routes/storefront");
 const blogRoutes = require("./routes/blogs");
 const bannerRoutes = require("./routes/banners");
 const faqRoutes = require("./routes/faqs");
+const locationRoutes = require("./routes/location");
 
 // Import Error Handler
 const errorHandler = require("./middleware/errorHandler");
@@ -121,6 +122,7 @@ app.use("/api/storefront", storefrontRoutes);
 app.use("/api/blogs", blogRoutes);
 app.use("/api/banners", bannerRoutes);
 app.use("/api/faqs", faqRoutes);
+app.use("/api/location", locationRoutes);
 
 // ---------------------------
 // Root Route

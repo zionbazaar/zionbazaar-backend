@@ -15,6 +15,7 @@ const {
 } = require('../utils/orderFulfillment');
 const { enforceCheckoutPolicy } = require('../utils/checkoutPolicy');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
+const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
 
 // @desc    Create verified Razorpay Order (+ pending DB Order)
 // @route   POST /api/payment/checkout
@@ -144,14 +145,25 @@ exports.checkout = async (req, res, next) => {
       courierName: selectedOption.courierName || '',
       estimatedDelivery: selectedOption.estimatedDelivery || '',
       deliveryPincode: pincode,
-      deliveryLat: Number.isFinite(Number(deliveryLat)) ? Number(deliveryLat) : undefined,
-      deliveryLng: Number.isFinite(Number(deliveryLng)) ? Number(deliveryLng) : undefined,
+      deliveryLat:
+        deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
+          ? Number(deliveryLat)
+          : undefined,
+      deliveryLng:
+        deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
+          ? Number(deliveryLng)
+          : undefined,
       shippingStatus: 'Awaiting Payment',
       isPaid: false,
       orderNotes
     });
 
     await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, shippingAddress.phone);
+    await saveFirstOrderAddressIfEmpty(
+      req.user?._id || req.user?.id,
+      dbOrder.shippingAddress,
+      req.user?.name
+    );
 
     res.status(200).json({
       success: true,
@@ -269,10 +281,15 @@ exports.paymentVerification = async (req, res, next) => {
 
     // Finalize inventory & cart, then push order to Shiprocket (fault-tolerant)
     await backfillUserPhoneIfMissing(claimedOrder.user, claimedOrder.shippingAddress?.phone);
+    const orderUser = await User.findById(claimedOrder.user);
+    await saveFirstOrderAddressIfEmpty(
+      claimedOrder.user,
+      claimedOrder.shippingAddress,
+      orderUser?.name || req.user?.name
+    );
     await finalizeInventoryAndCart(claimedOrder.orderItems, claimedOrder.user);
     const syncedOrder = (await dispatchOrderToShiprocket(claimedOrder._id)) || claimedOrder;
 
-    const orderUser = await User.findById(claimedOrder.user);
     await sendOrderConfirmationEmail(syncedOrder, orderUser || req.user);
 
     return res.status(200).json({
@@ -358,9 +375,14 @@ function scheduleWebhookFulfillment(claimedOrder) {
   setImmediate(async () => {
     try {
       await backfillUserPhoneIfMissing(claimedOrder.user, claimedOrder.shippingAddress?.phone);
+      const orderUser = await User.findById(claimedOrder.user);
+      await saveFirstOrderAddressIfEmpty(
+        claimedOrder.user,
+        claimedOrder.shippingAddress,
+        orderUser?.name
+      );
       await finalizeInventoryAndCart(claimedOrder.orderItems, claimedOrder.user);
       const syncedOrder = (await dispatchOrderToShiprocket(claimedOrder._id)) || claimedOrder;
-      const orderUser = await User.findById(claimedOrder.user);
       await sendOrderConfirmationEmail(syncedOrder, orderUser);
     } catch (err) {
       console.error(`[Razorpay Webhook Fulfillment Error] Order ${claimedOrder._id}:`, err.message);

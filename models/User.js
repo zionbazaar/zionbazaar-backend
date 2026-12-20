@@ -1,6 +1,75 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
+const addressSchema = new mongoose.Schema(
+  {
+    label: {
+      type: String,
+      enum: ['Home', 'Work', 'Other'],
+      default: 'Home',
+      trim: true,
+    },
+    fullName: {
+      type: String,
+      required: [true, 'Full name is required'],
+      trim: true,
+    },
+    phone: {
+      type: String,
+      required: [true, 'Phone number is required'],
+      trim: true,
+    },
+    addressLine1: {
+      type: String,
+      required: [true, 'Address line 1 is required'],
+      trim: true,
+    },
+    addressLine2: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    landmark: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    city: {
+      type: String,
+      required: [true, 'City is required'],
+      trim: true,
+    },
+    state: {
+      type: String,
+      required: [true, 'State is required'],
+      trim: true,
+    },
+    pincode: {
+      type: String,
+      required: [true, 'Pincode is required'],
+      trim: true,
+      match: [/^\d{6}$/, 'Please provide a valid 6-digit pincode'],
+    },
+    latitude: {
+      type: Number,
+      default: null,
+      min: [-90, 'Latitude must be between -90 and 90'],
+      max: [90, 'Latitude must be between -90 and 90'],
+    },
+    longitude: {
+      type: Number,
+      default: null,
+      min: [-180, 'Longitude must be between -180 and 180'],
+      max: [180, 'Longitude must be between -180 and 180'],
+    },
+    isDefault: {
+      type: Boolean,
+      default: false,
+    },
+  },
+  { _id: true, timestamps: true }
+);
+
 const userSchema = new mongoose.Schema(
   {
     name: {
@@ -74,9 +143,18 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    avatarPublicId: {
+      type: String,
+      default: '',
+      select: false,
+    },
     emailVerified: {
       type: Boolean,
       default: false,
+    },
+    addresses: {
+      type: [addressSchema],
+      default: [],
     },
     resetOtpHash: {
       type: String,
@@ -109,6 +187,7 @@ function stripSensitiveUserFields(_doc, ret) {
   delete ret.resetOtpExpires;
   delete ret.resetOtpAttempts;
   delete ret.resetOtpLastSentAt;
+  delete ret.avatarPublicId;
   return ret;
 }
 

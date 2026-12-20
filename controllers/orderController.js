@@ -14,6 +14,7 @@ const {
   enforceCheckoutPolicy
 } = require('../utils/checkoutPolicy');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
+const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
 
 const DUPLICATE_ORDER_WINDOW_MS = 15000;
 const activeUserOrderLocks = new Map();
@@ -242,8 +243,14 @@ exports.createOrder = async (req, res, next) => {
         courierName: selectedOption.courierName || '',
         estimatedDelivery: selectedOption.estimatedDelivery || '',
         deliveryPincode: pincode,
-        deliveryLat: Number.isFinite(Number(deliveryLat)) ? Number(deliveryLat) : undefined,
-        deliveryLng: Number.isFinite(Number(deliveryLng)) ? Number(deliveryLng) : undefined,
+        deliveryLat:
+          deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
+            ? Number(deliveryLat)
+            : undefined,
+        deliveryLng:
+          deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
+            ? Number(deliveryLng)
+            : undefined,
         shippingStatus: normalizedMethod === 'COD' ? 'Sync Pending' : 'Awaiting Payment',
         isPaid: false,
         orderNotes,
@@ -277,6 +284,11 @@ exports.createOrder = async (req, res, next) => {
     const createdOrder = outcome.order;
 
     await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, normalizedPhone);
+    await saveFirstOrderAddressIfEmpty(
+      req.user?._id || req.user?.id,
+      createdOrder.shippingAddress,
+      req.user?.name
+    );
 
     if (normalizedMethod === 'COD') {
       const syncedOrder = (await dispatchOrderToShiprocket(createdOrder._id)) || createdOrder;

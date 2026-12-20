@@ -1,9 +1,18 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const cloudinary = require('cloudinary').v2;
 const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
+const Order = require('../models/Order');
+const Wishlist = require('../models/Wishlist');
 const sendEmail = require('../utils/sendEmail');
 const { normalizeIndianMobile } = require('../utils/phone');
+const {
+  MAX_SAVED_ADDRESSES,
+  validateAndNormalizeAddress,
+  ensureSingleDefaultAddress,
+} = require('../utils/address');
 
 const BLOCKED_ACCOUNT_MESSAGE = 'Your account has been blocked. Please contact support.';
 
@@ -46,14 +55,42 @@ const generateToken = (id) => {
   });
 };
 
-function sanitizeAuthUser(user) {
+function sanitizeAddress(addr) {
+  if (!addr || typeof addr !== 'object') return null;
+  const lat = addr.latitude;
+  const lng = addr.longitude;
   return {
+    _id: addr._id,
+    label: ['Home', 'Work', 'Other'].includes(addr.label) ? addr.label : 'Home',
+    fullName: String(addr.fullName || '').trim(),
+    phone: String(addr.phone || '').trim(),
+    addressLine1: String(addr.addressLine1 || '').trim(),
+    addressLine2: String(addr.addressLine2 || '').trim(),
+    landmark: String(addr.landmark || '').trim(),
+    city: String(addr.city || '').trim(),
+    state: String(addr.state || '').trim(),
+    pincode: String(addr.pincode || '').trim(),
+    latitude: typeof lat === 'number' && Number.isFinite(lat) ? lat : null,
+    longitude: typeof lng === 'number' && Number.isFinite(lng) ? lng : null,
+    isDefault: Boolean(addr.isDefault),
+  };
+}
+
+function sanitizeAuthUser(user) {
+  const rawAddresses = Array.isArray(user?.addresses) ? user.addresses : [];
+  const addresses = rawAddresses.map(sanitizeAddress).filter(Boolean);
+  return {
+    _id: user._id,
     id: user._id,
-    name: user.name,
-    email: user.email,
+    name: user.name || '',
+    email: user.email || '',
     phone: user.phone || '',
-    role: user.role,
     avatar: user.avatar || '',
+    authProvider: user.authProvider || 'local',
+    emailVerified: Boolean(user.emailVerified),
+    role: user.role || 'user',
+    createdAt: user.createdAt || null,
+    addresses,
   };
 }
 
@@ -525,10 +562,10 @@ exports.googleAuth = async (req, res, next) => {
         user.googleId = googleSub;
       }
       user.emailVerified = true;
-      if (!user.avatar && pictureUrl) {
+      if (!String(user.avatar || '').trim() && pictureUrl) {
         user.avatar = pictureUrl;
       }
-      if (!user.name && displayName) {
+      if (!String(user.name || '').trim() && displayName) {
         user.name = displayName;
       }
       user.authProvider = user.password ? 'both' : 'google';
@@ -586,10 +623,482 @@ exports.updatePhone = async (req, res, next) => {
   }
 };
 
+function formatLastOrderAddress(recentOrder, user) {
+  const shipping = recentOrder && recentOrder.shippingAddress;
+  if (!shipping || typeof shipping !== 'object') return null;
+  const addressLine1 = String(shipping.street || '').trim();
+  const city = String(shipping.city || '').trim();
+  const state = String(shipping.state || '').trim();
+  const pincode = String(shipping.zipCode || recentOrder.deliveryPincode || '').trim();
+  if (!addressLine1 || !city || !state || !/^\d{6}$/.test(pincode)) {
+    return null;
+  }
+  const phone =
+    normalizeIndianMobile(shipping.phone) ||
+    String(shipping.phone || '').trim() ||
+    normalizeIndianMobile(user?.phone) ||
+    String(user?.phone || '').trim();
+
+  return {
+    label: 'Home',
+    fullName: String(user?.name || '').trim(),
+    phone,
+    addressLine1,
+    addressLine2: '',
+    landmark: '',
+    city,
+    state,
+    pincode,
+    isDefault: true,
+    fromOrderAt: recentOrder.createdAt || null,
+  };
+}
+
 exports.getMe = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id);
-    res.status(200).json({ success: true, user });
+    const userId = req.user?._id || req.user?.id;
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    const sanitizedUser = sanitizeAuthUser(user);
+    const hasSavedAddresses = sanitizedUser.addresses.length > 0;
+
+    const [ordersCount, wishlistDoc, recentOrder] = await Promise.all([
+      Order.countDocuments({ user: user._id }),
+      Wishlist.findOne({ user: user._id }).select('products').lean(),
+      hasSavedAddresses
+        ? Promise.resolve(null)
+        : Order.findOne({ user: user._id })
+            .sort({ createdAt: -1 })
+            .select('shippingAddress deliveryPincode createdAt')
+            .lean(),
+    ]);
+
+    const wishlistCount = Array.isArray(wishlistDoc?.products)
+      ? wishlistDoc.products.length
+      : 0;
+    const lastOrderAddress = !hasSavedAddresses && recentOrder
+      ? formatLastOrderAddress(recentOrder, user)
+      : null;
+
+    return res.status(200).json({
+      success: true,
+      user: sanitizedUser,
+      stats: {
+        ordersCount: Number(ordersCount || 0),
+        wishlistCount,
+        addressesCount: sanitizedUser.addresses.length,
+      },
+      lastOrderAddress,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.updateProfile = async (req, res, next) => {
+  try {
+    const rawName = req.body?.name;
+    const trimmedName = typeof rawName === 'string' ? rawName.trim() : '';
+
+    if (trimmedName.length < 2 || trimmedName.length > 80) {
+      return res.status(400).json({
+        success: false,
+        message: 'Full name must be between 2 and 80 characters.',
+      });
+    }
+
+    const updateFields = { name: trimmedName };
+
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'phone')) {
+      const rawPhone = String(req.body.phone ?? '').trim();
+      if (!rawPhone) {
+        updateFields.phone = '';
+      } else {
+        const normalizedPhone = normalizeIndianMobile(rawPhone);
+        if (!normalizedPhone) {
+          return res.status(400).json({
+            success: false,
+            message: 'Please enter a valid 10-digit Indian mobile number.',
+          });
+        }
+        updateFields.phone = normalizedPhone;
+      }
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    const updatedUser = await User.findByIdAndUpdate(
+      userId,
+      { $set: updateFields },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully.',
+      user: sanitizeAuthUser(updatedUser),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+function uploadAvatarBufferToCloudinary(buffer) {
+  return new Promise((resolve, reject) => {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'zionbazaar/avatars',
+        resource_type: 'image',
+        transformation: [
+          { width: 400, height: 400, crop: 'fill', gravity: 'face' },
+          { quality: 'auto', fetch_format: 'auto' },
+        ],
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        resolve(result);
+      }
+    );
+    uploadStream.end(buffer);
+  });
+}
+
+exports.uploadAvatar = async (req, res, next) => {
+  try {
+    const file =
+      req.file ||
+      (Array.isArray(req.files)
+        ? req.files.find((f) => ['avatar', 'image', 'file'].includes(f.fieldname))
+        : null);
+
+    if (!file || !file.buffer) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select an image file (JPG, PNG, or WebP, max 2 MB).',
+      });
+    }
+
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return res.status(503).json({
+        success: false,
+        message: 'Profile photo upload is temporarily unavailable.',
+      });
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    const existingUser = await User.findById(userId).select('+avatarPublicId');
+    if (!existingUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    const result = await uploadAvatarBufferToCloudinary(file.buffer);
+    if (!result || !result.secure_url) {
+      return res.status(502).json({
+        success: false,
+        message: 'Failed to upload profile photo. Please try again.',
+      });
+    }
+
+    const prevPublicId = String(existingUser.avatarPublicId || '').trim();
+    const newPublicId = String(result.public_id || '').trim();
+
+    const updatedUser = await User.findByIdAndUpdate(
+      userId,
+      {
+        $set: {
+          avatar: result.secure_url,
+          avatarPublicId: newPublicId,
+        },
+      },
+      { new: true }
+    );
+
+    if (prevPublicId && prevPublicId !== newPublicId) {
+      cloudinary.uploader
+        .destroy(prevPublicId, { resource_type: 'image' })
+        .catch((err) => {
+          console.warn('[AvatarCleanup] Failed to remove previous avatar:', err.message);
+        });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile photo updated successfully.',
+      avatar: updatedUser.avatar,
+      user: sanitizeAuthUser(updatedUser),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteAvatar = async (req, res, next) => {
+  try {
+    const userId = req.user?._id || req.user?.id;
+    const existingUser = await User.findById(userId).select('+avatarPublicId');
+    if (!existingUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    const prevPublicId = String(existingUser.avatarPublicId || '').trim();
+    const updatedUser = await User.findByIdAndUpdate(
+      userId,
+      {
+        $set: {
+          avatar: '',
+          avatarPublicId: '',
+        },
+      },
+      { new: true }
+    );
+
+    if (prevPublicId) {
+      cloudinary.uploader
+        .destroy(prevPublicId, { resource_type: 'image' })
+        .catch((err) => {
+          console.warn('[AvatarCleanup] Failed to remove deleted avatar:', err.message);
+        });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile photo removed.',
+      avatar: '',
+      user: sanitizeAuthUser(updatedUser),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.addAddress = async (req, res, next) => {
+  try {
+    const userId = req.user?._id || req.user?.id;
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    if (!Array.isArray(user.addresses)) {
+      user.addresses = [];
+    }
+
+    if (user.addresses.length >= MAX_SAVED_ADDRESSES) {
+      return res.status(400).json({
+        success: false,
+        message: `You can save up to ${MAX_SAVED_ADDRESSES} delivery addresses.`,
+      });
+    }
+
+    const parsed = validateAndNormalizeAddress(req.body);
+    if (!parsed.ok) {
+      return res.status(400).json({
+        success: false,
+        message: parsed.message,
+      });
+    }
+
+    const shouldBeDefault = user.addresses.length === 0 || parsed.address.isDefault;
+    if (shouldBeDefault) {
+      user.addresses.forEach((addr) => {
+        addr.isDefault = false;
+      });
+    }
+
+    user.addresses.push({
+      ...parsed.address,
+      isDefault: shouldBeDefault,
+    });
+
+    const createdSubdoc = user.addresses[user.addresses.length - 1];
+    ensureSingleDefaultAddress(
+      user.addresses,
+      shouldBeDefault ? createdSubdoc._id : null
+    );
+
+    await user.save({ validateModifiedOnly: true });
+    const sanitized = sanitizeAuthUser(user);
+
+    return res.status(201).json({
+      success: true,
+      message: 'Address saved successfully.',
+      addresses: sanitized.addresses,
+      user: sanitized,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.updateAddress = async (req, res, next) => {
+  try {
+    const { addressId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(addressId)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Address not found.',
+      });
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    const targetAddr = user.addresses.id(addressId);
+    if (!targetAddr) {
+      return res.status(404).json({
+        success: false,
+        message: 'Address not found.',
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const contentKeys = [
+      'label',
+      'fullName',
+      'phone',
+      'addressLine1',
+      'addressLine2',
+      'landmark',
+      'city',
+      'state',
+      'pincode',
+      'latitude',
+      'longitude',
+    ];
+    const hasContentUpdates = contentKeys.some((key) =>
+      Object.prototype.hasOwnProperty.call(body, key)
+    );
+
+    if (hasContentUpdates) {
+      const parsed = validateAndNormalizeAddress(body, targetAddr);
+      if (!parsed.ok) {
+        return res.status(400).json({
+          success: false,
+          message: parsed.message,
+        });
+      }
+      targetAddr.label = parsed.address.label;
+      targetAddr.fullName = parsed.address.fullName;
+      targetAddr.phone = parsed.address.phone;
+      targetAddr.addressLine1 = parsed.address.addressLine1;
+      targetAddr.addressLine2 = parsed.address.addressLine2;
+      targetAddr.landmark = parsed.address.landmark;
+      targetAddr.city = parsed.address.city;
+      targetAddr.state = parsed.address.state;
+      targetAddr.pincode = parsed.address.pincode;
+      targetAddr.latitude = parsed.address.latitude;
+      targetAddr.longitude = parsed.address.longitude;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(body, 'isDefault')) {
+      if (Boolean(body.isDefault)) {
+        ensureSingleDefaultAddress(user.addresses, targetAddr._id);
+      } else if (targetAddr.isDefault) {
+        const other = user.addresses.find(
+          (addr) => String(addr._id) !== String(targetAddr._id)
+        );
+        ensureSingleDefaultAddress(
+          user.addresses,
+          other ? other._id : targetAddr._id
+        );
+      } else {
+        ensureSingleDefaultAddress(user.addresses);
+      }
+    } else {
+      ensureSingleDefaultAddress(user.addresses);
+    }
+
+    await user.save({ validateModifiedOnly: true });
+    const sanitized = sanitizeAuthUser(user);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Address updated successfully.',
+      addresses: sanitized.addresses,
+      user: sanitized,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteAddress = async (req, res, next) => {
+  try {
+    const { addressId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(addressId)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Address not found.',
+      });
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    const targetAddr = user.addresses.id(addressId);
+    if (!targetAddr) {
+      return res.status(404).json({
+        success: false,
+        message: 'Address not found.',
+      });
+    }
+
+    const wasDefault = Boolean(targetAddr.isDefault);
+    user.addresses.pull(addressId);
+
+    if (user.addresses.length > 0) {
+      ensureSingleDefaultAddress(
+        user.addresses,
+        wasDefault ? user.addresses[0]._id : null
+      );
+    }
+
+    await user.save({ validateModifiedOnly: true });
+    const sanitized = sanitizeAuthUser(user);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Address deleted successfully.',
+      addresses: sanitized.addresses,
+      user: sanitized,
+    });
   } catch (error) {
     next(error);
   }
@@ -604,5 +1113,7 @@ exports._testHelpers = {
   hashResetOtp,
   verifyOtpHashTimingSafe,
   buildResetOtpEmail,
+  sanitizeAddress,
   sanitizeAuthUser,
+  formatLastOrderAddress,
 };

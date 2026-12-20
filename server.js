@@ -3,9 +3,11 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
-const rateLimit = require("express-rate-limit");
 const path = require("path");
 require("dotenv").config();
+
+// Import Rate Limiters
+const { globalApiLimiter, adminLimiter } = require("./middleware/rateLimiters");
 
 // Import DB Connection & Config
 const connectDB = require("./config/db");
@@ -32,14 +34,16 @@ const faqRoutes = require("./routes/faqs");
 // Import Error Handler
 const errorHandler = require("./middleware/errorHandler");
 
-// Initialize Configs
-configureCloudinary();
-connectDB();
+// Initialize Configs (skip external DB connect during isolated unit/rate-limit tests)
+if (process.env.NODE_ENV !== "test" && process.env.ZB_SKIP_DB_CONNECT !== "1") {
+  configureCloudinary();
+  connectDB();
+}
 
 // Initialize Express App
 const app = express();
 
-// Trust proxy (Required for Render, Heroku, etc. to read client IP correctly)
+// Trust proxy (Required for Render, Heroku, etc. to read client IP correctly before rate limiters)
 app.set("trust proxy", 1);
 
 // ---------------------------
@@ -51,36 +55,10 @@ app.use(cors());
 // ---------------------------
 // Rate Limiting
 // ---------------------------
-// Regular limiter for general API routes, skipping admin routes
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 100,
-  message: {
-    success: false,
-    message:
-      "Too many requests from this IP, please try again after 15 minutes",
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-  skip: (req) =>
-    req.originalUrl.startsWith("/api/admin") ||
-    req.originalUrl.startsWith("/api/shipping/webhook") ||
-    req.originalUrl.startsWith("/api/payment/razorpay-webhook"),
-});
-app.use("/api", limiter);
+// Generous global API limiter (skips public read-only catalog/config GETs, auth routes with smart limiters, admin, and webhooks)
+app.use("/api", globalApiLimiter);
 
 // Higher limit specifically for admin routes to prevent accidental lockouts during heavy admin operations
-const adminLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 500, // higher limit for admin actions
-  message: {
-    success: false,
-    message:
-      "Too many admin requests from this IP, please try again after 15 minutes",
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
 app.use("/api/admin", adminLimiter);
 
 // ---------------------------
@@ -172,11 +150,13 @@ app.use(errorHandler);
 // ---------------------------
 // Start Server
 // ---------------------------
-const PORT = process.env.PORT || 5001;
+if (require.main === module) {
+  const PORT = process.env.PORT || 5001;
 
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-  console.log(`📡 Environment: ${process.env.NODE_ENV}`);
-});
+  app.listen(PORT, () => {
+    console.log(`🚀 Server running on port ${PORT}`);
+    console.log(`📡 Environment: ${process.env.NODE_ENV}`);
+  });
+}
 
 module.exports = app;

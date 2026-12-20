@@ -336,8 +336,10 @@ exports.forgotPassword = async (req, res, next) => {
           1,
           Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000)
         );
+        res.setHeader('Retry-After', String(retryAfterSeconds));
         return res.status(429).json({
           success: false,
+          code: 'RATE_LIMITED',
           message: `Please wait ${retryAfterSeconds}s before requesting another OTP.`,
           retryAfterSeconds,
         });

@@ -21,7 +21,7 @@ function normalizeCheckoutMethod(paymentMethod = 'COD') {
  */
 function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', itemsPrice = null }) {
   if (user && user.isBlocked === true) {
-    throw createPolicyError(403, 'Your account has been restricted. Please contact support.');
+    throw createPolicyError(403, 'Your account has been blocked. Please contact support.');
   }
 
   const normalizedConfig = withSiteConfigDefaults(siteConfig);
@@ -92,7 +92,7 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
 
 async function enforceCheckoutPolicy({ user, paymentMethod = 'COD', itemsPrice = null }) {
   if (user && user.isBlocked === true) {
-    throw createPolicyError(403, 'Your account has been restricted. Please contact support.');
+    throw createPolicyError(403, 'Your account has been blocked. Please contact support.');
   }
   const complianceState = await getCachedComplianceState();
   return evaluateCheckoutPolicy({

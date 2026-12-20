@@ -1124,9 +1124,9 @@ exports.toggleCustomerBlock = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Customer not found' });
     }
 
-    const customer = await User.findById(req.params.id).select(
-      '_id name email phone role isBlocked blockReason createdAt'
-    );
+    const customer = await User.findById(req.params.id)
+      .select('_id name email phone role isBlocked blockReason createdAt')
+      .lean();
     if (!customer) {
       return res.status(404).json({ success: false, message: 'Customer not found' });
     }
@@ -1151,20 +1151,31 @@ exports.toggleCustomerBlock = async (req, res, next) => {
         ? parseBooleanInput(rawBlocked, !Boolean(customer.isBlocked))
         : !Boolean(customer.isBlocked);
 
-    customer.isBlocked = nextBlocked;
-    if (nextBlocked) {
-      customer.blockReason =
-        req.body?.blockReason !== undefined
-          ? sanitizeHtml(String(req.body.blockReason || ''))
-          : customer.blockReason || '';
-    } else {
-      customer.blockReason = '';
+    const nextBlockReason = nextBlocked
+      ? req.body?.blockReason !== undefined
+        ? sanitizeHtml(String(req.body.blockReason || ''))
+        : customer.blockReason || ''
+      : '';
+
+    const updatedCustomer = await User.findByIdAndUpdate(
+      customer._id,
+      {
+        $set: {
+          isBlocked: nextBlocked,
+          blockReason: nextBlockReason
+        }
+      },
+      { new: true }
+    )
+      .select('_id name email phone role isBlocked blockReason createdAt')
+      .lean();
+
+    if (!updatedCustomer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
     }
 
-    await customer.save();
-
     const orderStats = await Order.aggregate([
-      { $match: { user: customer._id } },
+      { $match: { user: updatedCustomer._id } },
       {
         $group: {
           _id: '$user',
@@ -1178,13 +1189,13 @@ exports.toggleCustomerBlock = async (req, res, next) => {
       }
     ]);
 
-    const safeCustomer = projectSafeCustomer(customer, orderStats[0]);
+    const safeCustomer = projectSafeCustomer(updatedCustomer, orderStats[0]);
 
     await logAdminAction(req, {
       action: nextBlocked ? 'block_customer' : 'unblock_customer',
       module: 'customers',
-      targetKey: String(customer._id),
-      summary: `${nextBlocked ? 'Blocked' : 'Unblocked'} ${customer.email}${customer.blockReason ? ` (${customer.blockReason})` : ''}`
+      targetKey: String(updatedCustomer._id),
+      summary: `${nextBlocked ? 'Blocked' : 'Unblocked'} ${updatedCustomer.email}${updatedCustomer.blockReason ? ` (${updatedCustomer.blockReason})` : ''}`
     });
 
     res.status(200).json({

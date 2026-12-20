@@ -3,6 +3,9 @@ const jwt = require('jsonwebtoken');
 const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
 const sendEmail = require('../utils/sendEmail');
+const { normalizeIndianMobile } = require('../utils/phone');
+
+const BLOCKED_ACCOUNT_MESSAGE = 'Your account has been blocked. Please contact support.';
 
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
@@ -48,6 +51,7 @@ function sanitizeAuthUser(user) {
     id: user._id,
     name: user.name,
     email: user.email,
+    phone: user.phone || '',
     role: user.role,
     avatar: user.avatar || '',
   };
@@ -161,7 +165,8 @@ async function verifyUserResetOtp(email, otp) {
     return {
       ok: false,
       status: 403,
-      message: 'Your account has been restricted. Please contact support.',
+      code: 'ACCOUNT_BLOCKED',
+      message: BLOCKED_ACCOUNT_MESSAGE,
     };
   }
 
@@ -262,6 +267,13 @@ exports.login = async (req, res, next) => {
     }
 
     if (!user.password) {
+      if (user.isBlocked) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_BLOCKED',
+          message: BLOCKED_ACCOUNT_MESSAGE,
+        });
+      }
       return res.status(401).json({
         success: false,
         message:
@@ -277,7 +289,8 @@ exports.login = async (req, res, next) => {
     if (user.isBlocked) {
       return res.status(403).json({
         success: false,
-        message: 'Your account has been restricted. Please contact support.',
+        code: 'ACCOUNT_BLOCKED',
+        message: BLOCKED_ACCOUNT_MESSAGE,
       });
     }
 
@@ -311,7 +324,8 @@ exports.forgotPassword = async (req, res, next) => {
     if (user.isBlocked) {
       return res.status(403).json({
         success: false,
-        message: 'Your account has been restricted. Please contact support.',
+        code: 'ACCOUNT_BLOCKED',
+        message: BLOCKED_ACCOUNT_MESSAGE,
       });
     }
 
@@ -378,6 +392,7 @@ exports.verifyResetOtp = async (req, res, next) => {
     if (!result.ok) {
       return res.status(result.status).json({
         success: false,
+        ...(result.code ? { code: result.code } : {}),
         message: result.message,
       });
     }
@@ -413,6 +428,7 @@ exports.resetPassword = async (req, res, next) => {
     if (!result.ok) {
       return res.status(result.status).json({
         success: false,
+        ...(result.code ? { code: result.code } : {}),
         message: result.message,
       });
     }
@@ -491,7 +507,8 @@ exports.googleAuth = async (req, res, next) => {
       if (user.isBlocked) {
         return res.status(403).json({
           success: false,
-          message: 'Your account has been restricted. Please contact support.',
+          code: 'ACCOUNT_BLOCKED',
+          message: BLOCKED_ACCOUNT_MESSAGE,
         });
       }
 
@@ -528,6 +545,40 @@ exports.googleAuth = async (req, res, next) => {
     }
 
     return res.status(200).json(buildAuthResponse(user));
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.updatePhone = async (req, res, next) => {
+  try {
+    const normalizedPhone = normalizeIndianMobile(req.body?.phone);
+    if (!normalizedPhone) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid 10-digit Indian mobile number.',
+      });
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    const updatedUser = await User.findByIdAndUpdate(
+      userId,
+      { $set: { phone: normalizedPhone } },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Mobile number saved successfully.',
+      user: sanitizeAuthUser(updatedUser),
+    });
   } catch (error) {
     next(error);
   }

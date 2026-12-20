@@ -9,6 +9,7 @@ const {
   verifyResetOtp,
   resetPassword,
   googleAuth,
+  updatePhone,
   getMe,
 } = require('../controllers/authController');
 const { protect } = require('../middleware/auth');
@@ -42,6 +43,7 @@ router.post('/forgot-password', otpAuthLimiter, forgotPassword);
 router.post('/verify-reset-otp', otpAuthLimiter, verifyResetOtp);
 router.post('/reset-password', otpAuthLimiter, resetPassword);
 router.post('/google', googleAuthLimiter, googleAuth);
+router.put('/phone', protect, updatePhone);
 router.get('/me', protect, getMe);
 
 module.exports = router;

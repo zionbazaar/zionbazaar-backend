@@ -13,6 +13,7 @@ const {
   normalizeCheckoutMethod,
   enforceCheckoutPolicy
 } = require('../utils/checkoutPolicy');
+const { backfillUserPhoneIfMissing } = require('../utils/phone');
 
 const DUPLICATE_ORDER_WINDOW_MS = 15000;
 const activeUserOrderLocks = new Map();
@@ -274,6 +275,8 @@ exports.createOrder = async (req, res, next) => {
     }
 
     const createdOrder = outcome.order;
+
+    await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, normalizedPhone);
 
     if (normalizedMethod === 'COD') {
       const syncedOrder = (await dispatchOrderToShiprocket(createdOrder._id)) || createdOrder;

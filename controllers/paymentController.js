@@ -14,6 +14,7 @@ const {
   dispatchOrderToShiprocket
 } = require('../utils/orderFulfillment');
 const { enforceCheckoutPolicy } = require('../utils/checkoutPolicy');
+const { backfillUserPhoneIfMissing } = require('../utils/phone');
 
 // @desc    Create verified Razorpay Order (+ pending DB Order)
 // @route   POST /api/payment/checkout
@@ -150,6 +151,8 @@ exports.checkout = async (req, res, next) => {
       orderNotes
     });
 
+    await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, shippingAddress.phone);
+
     res.status(200).json({
       success: true,
       order: rzpOrder,
@@ -265,6 +268,7 @@ exports.paymentVerification = async (req, res, next) => {
     }
 
     // Finalize inventory & cart, then push order to Shiprocket (fault-tolerant)
+    await backfillUserPhoneIfMissing(claimedOrder.user, claimedOrder.shippingAddress?.phone);
     await finalizeInventoryAndCart(claimedOrder.orderItems, claimedOrder.user);
     const syncedOrder = (await dispatchOrderToShiprocket(claimedOrder._id)) || claimedOrder;
 
@@ -353,6 +357,7 @@ function scheduleWebhookFulfillment(claimedOrder) {
   if (!claimedOrder || !claimedOrder._id) return;
   setImmediate(async () => {
     try {
+      await backfillUserPhoneIfMissing(claimedOrder.user, claimedOrder.shippingAddress?.phone);
       await finalizeInventoryAndCart(claimedOrder.orderItems, claimedOrder.user);
       const syncedOrder = (await dispatchOrderToShiprocket(claimedOrder._id)) || claimedOrder;
       const orderUser = await User.findById(claimedOrder.user);

@@ -13,7 +13,8 @@ function rejectIfUserBlocked(req, res) {
   if (req.user?.isBlocked) {
     res.status(403).json({
       success: false,
-      message: 'Your account has been restricted. Please contact support.'
+      code: 'ACCOUNT_BLOCKED',
+      message: 'Your account has been blocked. Please contact support.'
     });
     return true;
   }

@@ -32,14 +32,19 @@ const userSchema = new mongoose.Schema(
     },
     phone: {
       type: String,
-      required: [
-        function () {
-          return !this.googleId;
-        },
-        'Phone number is required',
-      ],
+      required: false,
       default: '',
       trim: true,
+      validate: {
+        validator: function (value) {
+          if (value === undefined || value === null) return true;
+          const trimmed = String(value).trim();
+          if (!trimmed) return true;
+          const digits = trimmed.replace(/\D/g, '');
+          return /^\+?[\d\s\-().]+$/.test(trimmed) && digits.length >= 7 && digits.length <= 15;
+        },
+        message: 'Please provide a valid phone number',
+      },
     },
     role: {
       type: String,

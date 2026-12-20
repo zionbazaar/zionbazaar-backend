@@ -1,6 +1,9 @@
 const SHIPROCKET_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
 const DEFAULT_LOCAL_RADIUS_KM = 15;
+const DEFAULT_LOCAL_STORE_RADIUS_KM = 8;
+const DEFAULT_LOCAL_DELIVERY_FEE = 40;
 const REQUEST_TIMEOUT_MS = 15000;
+const SERVICEABILITY_TIMEOUT_MS = 10000;
 
 // In-memory token cache
 let cachedToken = null;
@@ -26,6 +29,18 @@ function getShiprocketConfig() {
       ? parsedRadius
       : DEFAULT_LOCAL_RADIUS_KM;
 
+  const parsedLocalStoreRadius = Number(process.env.LOCAL_DELIVERY_RADIUS_KM);
+  const localStoreRadiusKm =
+    Number.isFinite(parsedLocalStoreRadius) && parsedLocalStoreRadius > 0
+      ? parsedLocalStoreRadius
+      : DEFAULT_LOCAL_STORE_RADIUS_KM;
+
+  const parsedLocalFee = Number(process.env.LOCAL_DELIVERY_FEE);
+  const localDeliveryFee =
+    Number.isFinite(parsedLocalFee) && parsedLocalFee >= 0
+      ? parsedLocalFee
+      : DEFAULT_LOCAL_DELIVERY_FEE;
+
   const localPincodes = String(process.env.SHIPROCKET_LOCAL_PINCODES || '')
     .split(',')
     .map((p) => p.trim())
@@ -39,6 +54,8 @@ function getShiprocketConfig() {
     pickupLat,
     pickupLng,
     localRadiusKm,
+    localStoreRadiusKm,
+    localDeliveryFee,
     localPincodes,
     webhookToken: process.env.SHIPROCKET_WEBHOOK_TOKEN || ''
   };
@@ -102,7 +119,7 @@ function invalidateShiprocketToken() {
  * Authenticate with Shiprocket and cache token in memory.
  * Deduplicates concurrent login calls and supports forced refresh.
  */
-async function getShiprocketToken(forceRefresh = false) {
+async function getShiprocketToken(forceRefresh = false, timeoutMs = REQUEST_TIMEOUT_MS) {
   if (!forceRefresh && cachedToken && Date.now() < cachedTokenExpiry) {
     return cachedToken;
   }
@@ -116,12 +133,14 @@ async function getShiprocketToken(forceRefresh = false) {
     throw new Error('Shiprocket credentials (SHIPROCKET_EMAIL / SHIPROCKET_PASSWORD) are not configured');
   }
 
+  const boundedTimeoutMs = Math.max(1000, Number(timeoutMs) || REQUEST_TIMEOUT_MS);
+
   inFlightAuthPromise = (async () => {
     const response = await fetch(`${SHIPROCKET_BASE_URL}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      signal: AbortSignal.timeout(boundedTimeoutMs)
     });
 
     const data = await safeJson(response);
@@ -178,17 +197,19 @@ function extractShiprocketError(data, httpStatus, defaultMessage = 'Shiprocket A
  * Execute an authenticated Shiprocket API request with automatic 401 refresh & retry.
  */
 async function shiprocketRequest(path, options = {}, retryOn401 = true) {
-  const token = await getShiprocketToken(false);
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || REQUEST_TIMEOUT_MS);
+  const { timeoutMs: _ignoredTimeout, ...fetchOptions } = options;
+  const token = await getShiprocketToken(false, timeoutMs);
   const url = `${SHIPROCKET_BASE_URL}${path}`;
 
   const response = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      ...(options.headers || {})
+      ...(fetchOptions.headers || {})
     },
-    signal: options.signal || AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    signal: fetchOptions.signal || AbortSignal.timeout(timeoutMs)
   });
 
   const data = await safeJson(response);
@@ -200,15 +221,15 @@ async function shiprocketRequest(path, options = {}, retryOn401 = true) {
 
   if (isUnauthorized && retryOn401) {
     invalidateShiprocketToken();
-    const freshToken = await getShiprocketToken(true);
+    const freshToken = await getShiprocketToken(true, timeoutMs);
     const retryResponse = await fetch(url, {
-      ...options,
+      ...fetchOptions,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${freshToken}`,
-        ...(options.headers || {})
+        ...(fetchOptions.headers || {})
       },
-      signal: options.signal || AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      signal: fetchOptions.signal || AbortSignal.timeout(timeoutMs)
     });
     const retryData = await safeJson(retryResponse);
     if (!retryResponse.ok || (retryData?.status_code && retryData.status_code >= 400)) {
@@ -269,46 +290,201 @@ function checkLocalQuickEligibility({ deliveryPincode, deliveryLat, deliveryLng 
     hasDeliveryCoords,
     hasPickupCoords,
     reason: !hasPickupCoords
-      ? 'Pickup coordinates not configured for local fast delivery'
-      : 'Share current location to check Same-Day local delivery availability'
+      ? 'Pickup coordinates not configured on server'
+      : 'Tap ⚡ Quick Delivery or pin your location on the map to check Same-Day delivery'
   };
 }
 
-function selectBestCourier(couriers, { preferHyperlocal = false } = {}) {
-  if (!Array.isArray(couriers) || couriers.length === 0) return null;
-
-  const valid = couriers.filter((c) => {
-    const rate = Number(c?.rate);
-    return c && c.blocked !== 1 && Number.isFinite(rate) && rate >= 0;
-  });
-  if (valid.length === 0) return null;
-
-  const filtered = preferHyperlocal
-    ? valid.filter((c) => c.is_hyperlocal === 1 || c.is_hyperlocal === true)
-    : valid.filter((c) => !c.is_hyperlocal);
-
-  const pool = filtered.length > 0 ? filtered : valid;
-
-  pool.sort((a, b) => {
-    const rateDiff = Number(a.rate) - Number(b.rate);
-    if (rateDiff !== 0) return rateDiff;
-
-    const etdDaysA = Number(a.estimated_delivery_days) || 99;
-    const etdDaysB = Number(b.estimated_delivery_days) || 99;
-    if (etdDaysA !== etdDaysB) return etdDaysA - etdDaysB;
-
-    return (Number(b.rating) || 0) - (Number(a.rating) || 0);
-  });
-
-  return pool[0];
+function getCourierName(courier) {
+  return String(
+    courier?.courier_name || courier?.courier_company_name || courier?.name || ''
+  ).trim();
 }
 
-function formatCourierOption(courier, mode = 'standard', distanceKm = null) {
-  const rate = Number(Number(courier.rate).toFixed(2));
+function parseFiniteNumber(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : null;
+}
+
+function isHyperlocalCourier(courier) {
+  if (!courier || typeof courier !== 'object') return false;
+  if (courier.__fromDedicatedHyperlocalArray) return true;
+  if (
+    courier.is_hyperlocal === 1 ||
+    courier.is_hyperlocal === true ||
+    String(courier.is_hyperlocal).trim().toLowerCase() === 'true' ||
+    String(courier.is_hyperlocal).trim() === '1'
+  ) {
+    return true;
+  }
+  if (
+    courier.is_new_hyperlocal === 1 ||
+    courier.is_new_hyperlocal === true ||
+    String(courier.is_new_hyperlocal).trim().toLowerCase() === 'true' ||
+    String(courier.is_new_hyperlocal).trim() === '1'
+  ) {
+    return true;
+  }
+  const mode = String(courier.mode || courier.courier_type || '').trim().toLowerCase();
+  if (mode === 'hyperlocal' || mode === 'quick') return true;
+  const name = getCourierName(courier);
+  if (
+    /\b(porter|borzo|shadowfax\s*local|dunzo|ola|uber|loadshare|flash|wefast|pidge|zypp|shiprocket\s*quick|rapido)\b/i.test(
+      name
+    )
+  ) {
+    return true;
+  }
+  if (
+    courier.is_hyperlocal !== false &&
+    courier.is_hyperlocal !== 0 &&
+    courier.is_surface !== true &&
+    courier.is_surface !== 1 &&
+    (String(courier.estimated_delivery_days || '').trim() === '0' ||
+      /\b(mins?|minutes?|hrs?|hours?|same[- ]?day)\b/i.test(String(courier.etd || '')))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAirCourier(courier) {
+  if (!courier || typeof courier !== 'object') return false;
+  if (
+    courier.is_surface === false ||
+    courier.is_surface === 0 ||
+    String(courier.is_surface).trim().toLowerCase() === 'false' ||
+    String(courier.is_surface).trim() === '0'
+  ) {
+    return true;
+  }
+  const modeStr = String(courier.mode ?? '').trim().toLowerCase();
+  if (modeStr === '1' || modeStr === 'air') {
+    return true;
+  }
+  const name = getCourierName(courier);
+  return /\bair\b/i.test(name);
+}
+
+function computeCourierTotalCost(courier, isCod = false) {
+  if (!courier || typeof courier !== 'object') return null;
+  const rateVal = parseFiniteNumber(courier.rate);
+  const freightVal = parseFiniteNumber(courier.freight_charge);
+  const altVal = parseFiniteNumber(
+    courier.shipping_charge ?? courier.estimated_rate ?? courier.total_charge
+  );
+  const baseRate = rateVal !== null ? rateVal : (freightVal !== null ? freightVal : altVal);
+  if (baseRate === null || baseRate < 0) return null;
+
+  const codCharge = isCod ? Math.max(0, Number(courier.cod_charges || 0) || 0) : 0;
+  // Shiprocket's live `rate` already equals freight + cod_charges when both are returned;
+  // avoid double-counting cod_charges while still adding cod_charges when rate is base freight.
+  const rateAlreadyIncludesCod =
+    isCod &&
+    codCharge > 0 &&
+    rateVal !== null &&
+    freightVal !== null &&
+    rateVal >= freightVal + codCharge - 0.05;
+
+  const total = rateAlreadyIncludesCod ? baseRate : baseRate + codCharge;
+  return Number(total.toFixed(2));
+}
+
+function isUnblockedValidCourier(courier, isCod = false) {
+  if (!courier || typeof courier !== 'object') return false;
+  if (
+    courier.blocked === 1 ||
+    courier.blocked === true ||
+    String(courier.blocked).trim() === '1'
+  ) {
+    return false;
+  }
+  return computeCourierTotalCost(courier, isCod) !== null;
+}
+
+function sortCouriersByCostAndQuality(pool, isCod = false) {
+  return [...pool].sort((a, b) => {
+    const costA = computeCourierTotalCost(a, isCod) ?? Number.POSITIVE_INFINITY;
+    const costB = computeCourierTotalCost(b, isCod) ?? Number.POSITIVE_INFINITY;
+    const rateDiff = costA - costB;
+    if (rateDiff !== 0) return rateDiff;
+
+    const etdDaysA = parseFiniteNumber(a.estimated_delivery_days) ?? 99;
+    const etdDaysB = parseFiniteNumber(b.estimated_delivery_days) ?? 99;
+    if (etdDaysA !== etdDaysB) return etdDaysA - etdDaysB;
+
+    return (parseFiniteNumber(b.rating) ?? 0) - (parseFiniteNumber(a.rating) ?? 0);
+  });
+}
+
+function extractHyperlocalCouriersFromResponse(data, isCod = false) {
+  const dedicatedArrays = [
+    data?.data?.hyperlocal_couriers,
+    data?.data?.quick_couriers,
+    data?.hyperlocal_couriers,
+    data?.quick_couriers
+  ];
+  const generalArrays = [
+    data?.data?.available_courier_companies,
+    data?.available_courier_companies,
+    data?.data?.couriers
+  ];
+
+  const merged = [];
+  const seen = new Set();
+
+  const pushUnique = (item, fromDedicated) => {
+    if (!item || typeof item !== 'object') return;
+    const candidate = fromDedicated ? { ...item, __fromDedicatedHyperlocalArray: true } : item;
+    if (!isUnblockedValidCourier(candidate, isCod)) return;
+    if (!fromDedicated && !isHyperlocalCourier(candidate)) return;
+    const key = `${candidate.courier_company_id ?? candidate.id ?? ''}|${getCourierName(candidate)}|${computeCourierTotalCost(candidate, isCod)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(candidate);
+  };
+
+  for (const arr of dedicatedArrays) {
+    if (!Array.isArray(arr)) continue;
+    arr.forEach((item) => pushUnique(item, true));
+  }
+  for (const arr of generalArrays) {
+    if (!Array.isArray(arr)) continue;
+    arr.forEach((item) => pushUnique(item, false));
+  }
+
+  return merged;
+}
+
+function selectBestCourier(couriers, { preferHyperlocal = false, isCod = false } = {}) {
+  if (!Array.isArray(couriers) || couriers.length === 0) return null;
+
+  const valid = couriers.filter((c) => isUnblockedValidCourier(c, isCod));
+  if (valid.length === 0) return null;
+
+  if (preferHyperlocal) {
+    const hyperlocalOnly = valid.filter((c) => isHyperlocalCourier(c));
+    if (hyperlocalOnly.length === 0) return null;
+    return sortCouriersByCostAndQuality(hyperlocalOnly, isCod)[0];
+  }
+
+  const nonHyperlocal = valid.filter((c) => !isHyperlocalCourier(c));
+  if (nonHyperlocal.length === 0) return null;
+
+  const surfaceCouriers = nonHyperlocal.filter((c) => !isAirCourier(c));
+  const pool = surfaceCouriers.length > 0 ? surfaceCouriers : nonHyperlocal;
+  return sortCouriersByCostAndQuality(pool, isCod)[0];
+}
+
+function formatCourierOption(courier, mode = 'standard', distanceKm = null, isCod = false) {
+  const computedRate = computeCourierTotalCost(courier, isCod);
+  const rate = Number((computedRate !== null ? computedRate : Number(courier.rate || 0)).toFixed(2));
   const courierId = courier.courier_company_id ?? courier.id;
-  const courierName = courier.courier_name || courier.courier_company_name || 'Shiprocket Courier';
+  const courierName = getCourierName(courier) || 'Shiprocket Courier';
   const etdRaw = courier.etd || '';
   const days = courier.estimated_delivery_days;
+  const isSurface = mode === 'quick' ? false : !isAirCourier(courier);
 
   let estimatedDelivery;
   if (mode === 'quick') {
@@ -326,10 +502,18 @@ function formatCourierOption(courier, mode = 'standard', distanceKm = null) {
   return {
     available: true,
     mode,
+    ...(mode === 'standard'
+      ? {
+          isSurface,
+          transportMode: isSurface ? 'surface' : 'air'
+        }
+      : {}),
     label:
       mode === 'quick'
         ? 'Local Fast Delivery (Same-Day)'
-        : 'Standard Delivery (All-India, 2–6 Days)',
+        : isSurface
+          ? 'Standard Delivery (Surface)'
+          : 'Standard Delivery (Air)',
     courierId,
     courierName,
     shippingCharge: rate,
@@ -340,7 +524,7 @@ function formatCourierOption(courier, mode = 'standard', distanceKm = null) {
 }
 
 /**
- * Query Shiprocket standard All-India courier serviceability.
+ * Query Shiprocket standard All-India courier serviceability (Surface preferred over Air).
  */
 async function getStandardServiceability({
   deliveryPincode,
@@ -366,24 +550,55 @@ async function getStandardServiceability({
   });
 
   const data = await shiprocketRequest(`/courier/serviceability/?${params.toString()}`, {
-    method: 'GET'
+    method: 'GET',
+    timeoutMs: SERVICEABILITY_TIMEOUT_MS
   });
 
   const couriers = data?.data?.available_courier_companies || [];
-  const best = selectBestCourier(couriers, { preferHyperlocal: false });
+  const validNonHyperlocal = couriers.filter(
+    (c) => isUnblockedValidCourier(c, isCod) && !isHyperlocalCourier(c)
+  );
+  const surfaceCouriers = validNonHyperlocal.filter((c) => !isAirCourier(c));
+  const airCouriers = validNonHyperlocal.filter((c) => isAirCourier(c));
+  const best = selectBestCourier(couriers, { preferHyperlocal: false, isCod });
+
+  const lowestSurface = surfaceCouriers.length > 0
+    ? computeCourierTotalCost(sortCouriersByCostAndQuality(surfaceCouriers, isCod)[0], isCod)
+    : null;
+  const lowestAir = airCouriers.length > 0
+    ? computeCourierTotalCost(sortCouriersByCostAndQuality(airCouriers, isCod)[0], isCod)
+    : null;
+  const modeFlags = Array.from(
+    new Set(
+      validNonHyperlocal.map((c) => `${c.mode ?? 'na'}:${c.is_surface ?? 'na'}`)
+    )
+  ).join(',');
+
+  console.log(
+    `[Shiprocket Standard] pincode=${String(deliveryPincode).trim()} total=${couriers.length} nonHyperlocal=${validNonHyperlocal.length} surfaceCount=${surfaceCouriers.length} airCount=${airCouriers.length} lowestSurface=${lowestSurface ?? 'none'} lowestAir=${lowestAir ?? 'none'} modes=[${modeFlags}]`
+  );
+
   if (!best) {
-    return { available: false, courier: null, couriersCount: 0 };
+    return {
+      available: false,
+      courier: null,
+      couriersCount: 0,
+      surfaceCount: 0,
+      airCount: 0
+    };
   }
 
   return {
     available: true,
-    courier: formatCourierOption(best, 'standard'),
-    couriersCount: couriers.length
+    courier: formatCourierOption(best, 'standard', null, isCod),
+    couriersCount: validNonHyperlocal.length,
+    surfaceCount: surfaceCouriers.length,
+    airCount: airCouriers.length
   };
 }
 
 /**
- * Query Shiprocket Hyperlocal / Quick serviceability with graceful failure handling.
+ * Query Shiprocket Hyperlocal / Quick serviceability with strict 10s deadline & graceful handling.
  */
 async function getHyperlocalServiceability({
   deliveryPincode,
@@ -404,8 +619,10 @@ async function getHyperlocalServiceability({
   if (!eligibility.eligible) {
     return {
       available: false,
+      codRestricted: false,
       eligibility,
       courier: null,
+      couriersCount: 0,
       reason: eligibility.reason
     };
   }
@@ -414,19 +631,21 @@ async function getHyperlocalServiceability({
   if (!config.pickupPincode) {
     return {
       available: false,
+      codRestricted: false,
       eligibility,
       courier: null,
+      couriersCount: 0,
       reason: 'Pickup pincode not configured'
     };
   }
 
-  try {
+  const deadline = Date.now() + SERVICEABILITY_TIMEOUT_MS;
+  const buildParams = (codFlag) => {
     const params = new URLSearchParams({
       pickup_postcode: config.pickupPincode,
       delivery_postcode: String(deliveryPincode).trim(),
       weight: String(Math.max(0.1, Number(weight) || 0.5)),
-      cod: isCod ? '1' : '0',
-      is_hyperlocal: '1',
+      cod: codFlag ? '1' : '0',
       is_new_hyperlocal: '1',
       length: String(Math.max(1, Number(length) || 15)),
       breadth: String(Math.max(1, Number(breadth) || 15)),
@@ -435,45 +654,88 @@ async function getHyperlocalServiceability({
 
     if (isValidCoordinatePair(config.pickupLat, config.pickupLng)) {
       params.set('lat_from', String(config.pickupLat));
-      params.set('lon_from', String(config.pickupLng));
+      params.set('long_from', String(config.pickupLng));
     }
     const lat = parseCoordinate(deliveryLat);
     const lng = parseCoordinate(deliveryLng);
     if (isValidCoordinatePair(lat, lng)) {
       params.set('lat_to', String(lat));
-      params.set('lon_to', String(lng));
+      params.set('long_to', String(lng));
     }
+    return params;
+  };
 
-    const data = await shiprocketRequest(`/courier/serviceability/?${params.toString()}`, {
-      method: 'GET'
+  try {
+    const remainingMs = Math.max(1000, deadline - Date.now());
+    const data = await shiprocketRequest(`/courier/serviceability/?${buildParams(isCod).toString()}`, {
+      method: 'GET',
+      timeoutMs: remainingMs
     });
 
-    const couriers = data?.data?.available_courier_companies || [];
-    const bestQuick = selectBestCourier(couriers, { preferHyperlocal: true });
+    const hyperlocalCouriers = extractHyperlocalCouriersFromResponse(data, isCod);
+    const bestQuick = selectBestCourier(hyperlocalCouriers, { preferHyperlocal: true, isCod });
 
     if (!bestQuick) {
+      if (isCod && deadline - Date.now() >= 1500) {
+        try {
+          const prepaidData = await shiprocketRequest(
+            `/courier/serviceability/?${buildParams(false).toString()}`,
+            {
+              method: 'GET',
+              timeoutMs: Math.max(1000, deadline - Date.now())
+            }
+          );
+          const prepaidHyperlocal = extractHyperlocalCouriersFromResponse(prepaidData, false);
+          if (prepaidHyperlocal.length > 0) {
+            return {
+              available: false,
+              codRestricted: true,
+              eligibility,
+              courier: null,
+              couriersCount: 0,
+              reason: 'Available for Prepaid orders (switch payment to Razorpay for Same-Day Quick Delivery)'
+            };
+          }
+        } catch (prepaidErr) {
+          console.warn('[Shiprocket Hyperlocal] Prepaid check failed:', prepaidErr.message);
+        }
+      }
+
       return {
         available: false,
+        codRestricted: false,
         eligibility,
         courier: null,
-        reason: 'No Same-Day hyperlocal riders available for this address right now'
+        couriersCount: 0,
+        reason: 'No hyperlocal riders online right now (e.g. late night / area unavailable)'
       };
     }
 
     return {
       available: true,
+      codRestricted: false,
       eligibility: { ...eligibility, eligible: true },
-      courier: formatCourierOption(bestQuick, 'quick', eligibility.distanceKm),
+      courier: formatCourierOption(bestQuick, 'quick', eligibility.distanceKm, isCod),
+      couriersCount: hyperlocalCouriers.length,
       reason: null
     };
   } catch (error) {
     // Graceful fallback: never break standard checkout if hyperlocal isn't enabled yet
     console.warn('[Shiprocket Hyperlocal] Unavailable:', error.message);
+    const lowerErr = String(error.message || '').toLowerCase();
+    let reason = 'No hyperlocal riders online right now (e.g. late night / area unavailable)';
+    if (lowerErr.includes('timeout') || lowerErr.includes('abort')) {
+      reason = 'Quick Delivery rate check timed out — please try again shortly';
+    } else if (lowerErr.includes('radius') || lowerErr.includes('distance') || lowerErr.includes('outside')) {
+      reason = 'Outside hyperlocal delivery radius';
+    }
     return {
       available: false,
+      codRestricted: false,
       eligibility,
       courier: null,
-      reason: 'Local Fast Delivery is currently unavailable for this Shiprocket account or route'
+      couriersCount: 0,
+      reason
     };
   }
 }
@@ -558,11 +820,11 @@ async function createShiprocketAdhocOrder(order, packageSpecs) {
     payload.is_new_hyperlocal = 1;
     if (isValidCoordinatePair(config.pickupLat, config.pickupLng)) {
       payload.lat_from = String(config.pickupLat);
-      payload.lon_from = String(config.pickupLng);
+      payload.long_from = String(config.pickupLng);
     }
     if (isValidCoordinatePair(order.deliveryLat, order.deliveryLng)) {
       payload.lat_to = String(order.deliveryLat);
-      payload.lon_to = String(order.deliveryLng);
+      payload.long_to = String(order.deliveryLng);
     }
   }
 
@@ -874,11 +1136,23 @@ module.exports = {
   getShiprocketConfig,
   getShiprocketToken,
   invalidateShiprocketToken,
+  parseCoordinate,
+  isValidCoordinatePair,
+  calculateDistanceKm,
   checkLocalQuickEligibility,
   getStandardServiceability,
   getHyperlocalServiceability,
   getShippingRates,
   calculatePackageSpecsFromItems,
   fulfillOrderWithShiprocket,
-  mapShiprocketWebhookStatus
+  mapShiprocketWebhookStatus,
+  _testHelpers: {
+    getCourierName,
+    isHyperlocalCourier,
+    isAirCourier,
+    computeCourierTotalCost,
+    selectBestCourier,
+    extractHyperlocalCouriersFromResponse,
+    formatCourierOption
+  }
 };

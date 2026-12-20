@@ -15,13 +15,21 @@ function normalizeClientIp(rawIp) {
   return ip;
 }
 
+function isLoopbackIp(rawIp) {
+  const ip = normalizeClientIp(rawIp);
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
 function normalizeAuthEmail(rawEmail) {
   return String(rawEmail || '').trim().toLowerCase();
 }
 
-function getApiPathname(req) {
-  const rawUrl = String((req && (req.originalUrl || req.url)) || '');
-  return rawUrl.split('?')[0];
+function shouldSkipAuthRateLimit(req) {
+  const method = String((req && req.method) || 'GET').toUpperCase();
+  if (method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  return isLoopbackIp(req && req.ip);
 }
 
 function computeRetryAfterSeconds(req, options) {
@@ -53,68 +61,16 @@ function createLimiter(config) {
   return rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
+    skip: shouldSkipAuthRateLimit,
     handler: rateLimitHandler,
     ...config,
   });
 }
 
-function shouldSkipGlobalApiLimit(req) {
-  const method = String((req && req.method) || 'GET').toUpperCase();
-  if (method === 'HEAD' || method === 'OPTIONS') {
-    return true;
-  }
-
-  const pathname = getApiPathname(req);
-
-  if (
-    pathname === '/api/admin' ||
-    pathname.startsWith('/api/admin/') ||
-    pathname === '/api/auth' ||
-    pathname.startsWith('/api/auth/') ||
-    pathname.startsWith('/api/shipping/webhook') ||
-    pathname.startsWith('/api/payment/razorpay-webhook')
-  ) {
-    return true;
-  }
-
-  if (
-    method === 'GET' &&
-    (
-      pathname.startsWith('/api/products') ||
-      pathname.startsWith('/api/storefront') ||
-      pathname.startsWith('/api/banners') ||
-      pathname.startsWith('/api/blogs') ||
-      pathname.startsWith('/api/faqs') ||
-      pathname.startsWith('/api/settings')
-    )
-  ) {
-    return true;
-  }
-
-  return false;
-}
-
-const globalApiLimiter = createLimiter({
-  windowMs: 15 * 60 * 1000,
-  limit: 1000,
-  keyGenerator: (req) => ipKeyGenerator(normalizeClientIp(req.ip)),
-  skip: shouldSkipGlobalApiLimit,
-});
-
-const adminLimiter = createLimiter({
-  windowMs: 15 * 60 * 1000,
-  limit: 1500,
-  keyGenerator: (req) => ipKeyGenerator(normalizeClientIp(req.ip)),
-  skip: (req) => {
-    const method = String((req && req.method) || 'GET').toUpperCase();
-    return method === 'HEAD' || method === 'OPTIONS';
-  },
-});
-
-// Login: 15 failed attempts per 5 minutes keyed by normalized IP + email; genuine logins never count.
+// 1. Login: max 20 failed attempts / 5 min per IP + email; genuine logins never count.
 const loginLimiter = createLimiter({
   windowMs: 5 * 60 * 1000,
-  limit: 15,
+  limit: 20,
   skipSuccessfulRequests: true,
   keyGenerator: (req) => {
     const ip = ipKeyGenerator(normalizeClientIp(req.ip));
@@ -123,70 +79,52 @@ const loginLimiter = createLimiter({
   },
 });
 
-// Register: 25 failed attempts per 10 minutes; successful signups never count.
+// 2. Register: max 25 failed attempts / 10 min per IP + email; successful signups never count.
 const registerLimiter = createLimiter({
   windowMs: 10 * 60 * 1000,
   limit: 25,
   skipSuccessfulRequests: true,
   keyGenerator: (req) => {
     const ip = ipKeyGenerator(normalizeClientIp(req.ip));
-    const email = normalizeAuthEmail(req.body && req.body.email);
-    return email ? `register:${ip}:${email}` : `register:${ip}`;
+    const email = normalizeAuthEmail(req.body && req.body.email) || 'anonymous';
+    return `register:${ip}:${email}`;
   },
 });
 
-// Google Sign-In: 25 failed attempts per 10 minutes; genuine sign-ins never count.
-const googleAuthLimiter = createLimiter({
-  windowMs: 10 * 60 * 1000,
-  limit: 25,
-  skipSuccessfulRequests: true,
-  keyGenerator: (req) => `google:${ipKeyGenerator(normalizeClientIp(req.ip))}`,
-});
-
-// Phone Save: 25 failed attempts per 10 minutes; successful updates never count.
-const phoneUpdateLimiter = createLimiter({
-  windowMs: 10 * 60 * 1000,
-  limit: 25,
-  skipSuccessfulRequests: true,
-  keyGenerator: (req) => {
-    const userId = req.user && (req.user._id || req.user.id);
-    if (userId) return `phone:user:${userId}`;
-    return `phone:ip:${ipKeyGenerator(normalizeClientIp(req.ip))}`;
-  },
-});
-
-// OTP routes: primarily per normalized email (8 / 15 min) plus a generous CGNAT-safe IP ceiling (40 / 15 min).
-const otpEmailLimiter = createLimiter({
+// 3. Forgot Password: max 8 attempts / 15 min per IP + email (paired with 60s OTP resend cooldown).
+const forgotPasswordLimiter = createLimiter({
   windowMs: 15 * 60 * 1000,
   limit: 8,
   keyGenerator: (req) => {
-    const route = String((req && req.path) || '/otp').toLowerCase();
-    const email = normalizeAuthEmail(req.body && req.body.email);
-    if (email) return `otp:email:${route}:${email}`;
-    return `otp:ip:${route}:${ipKeyGenerator(normalizeClientIp(req.ip))}`;
+    const ip = ipKeyGenerator(normalizeClientIp(req.ip));
+    const email = normalizeAuthEmail(req.body && req.body.email) || 'anonymous';
+    return `forgot:${ip}:${email}`;
   },
 });
 
-const otpIpCeilingLimiter = createLimiter({
-  windowMs: 15 * 60 * 1000,
-  limit: 40,
-  keyGenerator: (req) => `otp-ceiling:${ipKeyGenerator(normalizeClientIp(req.ip))}`,
+// 4. Reset Password: max 15 failed attempts / 10 min per IP + email; successful resets never count.
+const resetPasswordLimiter = createLimiter({
+  windowMs: 10 * 60 * 1000,
+  limit: 15,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => {
+    const ip = ipKeyGenerator(normalizeClientIp(req.ip));
+    const email = normalizeAuthEmail(req.body && req.body.email) || 'anonymous';
+    return `reset:${ip}:${email}`;
+  },
 });
 
 module.exports = {
   FRIENDLY_RATE_LIMIT_MESSAGE,
   normalizeClientIp,
+  isLoopbackIp,
   normalizeAuthEmail,
+  shouldSkipAuthRateLimit,
   computeRetryAfterSeconds,
   rateLimitHandler,
   createLimiter,
-  shouldSkipGlobalApiLimit,
-  globalApiLimiter,
-  adminLimiter,
   loginLimiter,
   registerLimiter,
-  googleAuthLimiter,
-  phoneUpdateLimiter,
-  otpEmailLimiter,
-  otpIpCeilingLimiter,
+  forgotPasswordLimiter,
+  resetPasswordLimiter,
 };

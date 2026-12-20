@@ -42,7 +42,9 @@ async function sendOrderConfirmationEmail(order, user) {
     const deliveryLabel =
       order.deliveryMode === 'quick'
         ? 'Local Fast Delivery (Same-Day)'
-        : 'Standard Delivery (All-India)';
+        : order.deliveryMode === 'local'
+          ? 'Local Store Delivery (Same / Next Day)'
+          : 'Standard Delivery (All-India)';
 
     const emailMessage = `
       <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: auto; border: 1px solid #eee; padding: 20px; border-radius: 10px;">
@@ -111,6 +113,30 @@ async function dispatchOrderToShiprocket(orderId) {
       .populate('orderItems.product');
 
     if (!populatedOrder) return null;
+
+    if (populatedOrder.deliveryMode === 'local') {
+      populatedOrder.courierName = populatedOrder.courierName || 'ZionBazaar Local Delivery';
+      populatedOrder.trackingProvider = populatedOrder.courierName;
+      populatedOrder.estimatedDelivery =
+        populatedOrder.estimatedDelivery || 'Same / Next Day Local Delivery';
+      populatedOrder.shippingStatus = 'Local Delivery Scheduled';
+      populatedOrder.shippingSyncStatus = 'SYNCED';
+      populatedOrder.shippingSyncError = '';
+      const hasLocalEntry = (populatedOrder.trackingHistory || []).some(
+        (entry) => entry.status === 'Local Delivery Scheduled'
+      );
+      if (!hasLocalEntry) {
+        populatedOrder.trackingHistory.push({
+          status: 'Local Delivery Scheduled',
+          activity: 'Order assigned to ZionBazaar Local Store Delivery.',
+          location: 'Local Store Dispatch',
+          timestamp: new Date()
+        });
+      }
+      await populatedOrder.save();
+      return populatedOrder;
+    }
+
     await fulfillOrderWithShiprocket(populatedOrder);
     return populatedOrder;
   } catch (err) {

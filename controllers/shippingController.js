@@ -30,7 +30,10 @@ function timingSafeMatch(received, expected) {
 exports.getShippingRates = async (req, res, next) => {
   try {
     const deliveryPincode = req.body.deliveryPincode || req.body.pincode;
-    const { deliveryLat, deliveryLng, paymentMethod = 'PREPAID' } = req.body;
+    const deliveryLat = req.body.deliveryLat ?? req.body.lat ?? req.body.lat_to;
+    const deliveryLng =
+      req.body.deliveryLng ?? req.body.lng ?? req.body.lon ?? req.body.long_to ?? req.body.lon_to;
+    const { paymentMethod = 'PREPAID' } = req.body;
     const rawItems = req.body.items || req.body.orderItems;
 
     if (!deliveryPincode) {
@@ -56,6 +59,7 @@ exports.getShippingRates = async (req, res, next) => {
     });
 
     const std = quote.options.standard;
+    const primaryOption = quote.options[quote.recommendedMode] || std;
     const complianceState = await getCachedComplianceState();
     const rules = withSiteConfigDefaults(complianceState.siteConfig).checkoutRules || {};
     const isCodMethod = String(paymentMethod || '').trim().toUpperCase() === 'COD';
@@ -77,9 +81,9 @@ exports.getShippingRates = async (req, res, next) => {
         freeShippingThreshold: Number(rules.freeShippingThreshold || 0)
       },
       // Backward-compatible top-level fields
-      shippingPrice: std.shippingCharge,
-      courier: std.courierName,
-      etd: std.estimatedDelivery
+      shippingPrice: primaryOption.shippingCharge,
+      courier: primaryOption.courierName,
+      etd: primaryOption.estimatedDelivery
     });
   } catch (error) {
     next(error);

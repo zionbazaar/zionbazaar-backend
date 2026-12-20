@@ -6,7 +6,12 @@ const {
   getCachedComplianceState,
   isProductAllowedByConfig
 } = require('./productCompliance');
+const { withSiteConfigDefaults } = require('./cmsDefaults');
 const {
+  getShiprocketConfig,
+  parseCoordinate,
+  isValidCoordinatePair,
+  calculateDistanceKm,
   calculatePackageSpecsFromItems,
   getStandardServiceability,
   getHyperlocalServiceability
@@ -170,11 +175,18 @@ async function computeShippingQuote({
   }
 
   const isCod = String(paymentMethod || '').toUpperCase() === 'COD';
+  const config = getShiprocketConfig();
 
   let settings = await Settings.findOne();
   if (!settings) {
     settings = await Settings.create({});
   }
+  const complianceState = await getCachedComplianceState();
+  const rules = withSiteConfigDefaults(complianceState.siteConfig).checkoutRules || {};
+  const freeShippingThreshold =
+    Number(rules.freeShippingThreshold || 0) > 0
+      ? Number(rules.freeShippingThreshold)
+      : Number(settings.freeShippingThreshold || 0);
 
   const [standardSettled, quickSettled] = await Promise.allSettled([
     getStandardServiceability({
@@ -212,11 +224,15 @@ async function computeShippingQuote({
       console.warn('[Shipping Quote] Standard Shiprocket rate unavailable, using fallback:', standardSettled.reason?.message);
     }
     const fallbackRate =
-      itemsPrice >= settings.freeShippingThreshold ? 0 : Number(settings.flatShippingRate || 40);
+      freeShippingThreshold > 0 && itemsPrice >= freeShippingThreshold
+        ? 0
+        : Number(settings.flatShippingRate || 40);
     standardOption = {
       available: true,
       mode: 'standard',
-      label: 'Standard Delivery (All-India, 2–6 Days)',
+      isSurface: true,
+      transportMode: 'surface',
+      label: 'Standard Delivery (Surface)',
       courierId: null,
       courierName: 'Standard Courier',
       shippingCharge: Number(fallbackRate.toFixed(2)),
@@ -233,12 +249,14 @@ async function computeShippingQuote({
     if (quickSettled.value.available && quickSettled.value.courier) {
       quickOption = {
         ...quickSettled.value.courier,
+        codRestricted: false,
         isFallback: false
       };
     } else {
       quickOption = {
         available: false,
         mode: 'quick',
+        codRestricted: Boolean(quickSettled.value.codRestricted),
         label: 'Local Fast Delivery (Same-Day)',
         reason: quickSettled.value.reason || 'Local Fast Delivery is not available'
       };
@@ -247,20 +265,86 @@ async function computeShippingQuote({
     quickOption = {
       available: false,
       mode: 'quick',
+      codRestricted: false,
       label: 'Local Fast Delivery (Same-Day)',
-      reason: 'Local Fast Delivery is currently unavailable'
+      reason: 'No hyperlocal riders online right now (e.g. late night / area unavailable)'
     };
   }
+
+  const lat = parseCoordinate(deliveryLat);
+  const lng = parseCoordinate(deliveryLng);
+  const hasCoords = isValidCoordinatePair(lat, lng);
+  const hasPickupCoords = isValidCoordinatePair(config.pickupLat, config.pickupLng);
+  const distanceKm =
+    hasCoords && hasPickupCoords
+      ? Number(calculateDistanceKm(config.pickupLat, config.pickupLng, lat, lng).toFixed(2))
+      : null;
+
+  const samePincode = Boolean(config.pickupPincode && cleanPincode === config.pickupPincode);
+  const withinLocalRadius = distanceKm !== null && distanceKm <= config.localStoreRadiusKm;
+  const isLocalZone = samePincode || withinLocalRadius;
+
+  const effectiveLocalFee =
+    freeShippingThreshold > 0 && Number(itemsPrice) >= freeShippingThreshold
+      ? 0
+      : Number(config.localDeliveryFee.toFixed(2));
+
+  const localOption = isLocalZone
+    ? {
+        available: true,
+        mode: 'local',
+        isLocal: true,
+        isSurface: false,
+        transportMode: 'local',
+        label: 'Local Store Delivery',
+        courierId: null,
+        courierName: 'ZionBazaar Local Delivery',
+        shippingCharge: effectiveLocalFee,
+        estimatedDelivery: 'Same / Next Day Local Delivery',
+        etd: 'Same / Next Day Local Delivery',
+        samePincode,
+        ...(distanceKm !== null ? { distanceKm } : {}),
+        isFallback: false
+      }
+    : {
+        available: false,
+        mode: 'local',
+        label: 'Local Store Delivery',
+        reason: 'Outside local store delivery zone'
+      };
+
+  const hasLiveSurface = !standardOption.isFallback && standardOption.isSurface !== false;
+  let recommendedMode = 'standard';
+  if (isLocalZone) {
+    if (!hasLiveSurface || standardOption.shippingCharge > effectiveLocalFee) {
+      recommendedMode = 'local';
+    } else {
+      recommendedMode = 'standard';
+    }
+  }
+
+  const surfaceCount =
+    standardSettled.status === 'fulfilled' ? Number(standardSettled.value?.surfaceCount || 0) : 0;
+  const hyperlocalCount =
+    quickSettled.status === 'fulfilled' ? Number(quickSettled.value?.couriersCount || 0) : 0;
+
+  console.log(
+    `[Shiprocket] pincode=${cleanPincode} hasCoords=${hasCoords} isLocalZone=${isLocalZone} surfaceCount=${surfaceCount} hyperlocalCount=${hyperlocalCount} recommendedMode=${recommendedMode} selectedStandard=${standardOption.courierName || 'Standard'}(${standardOption.isSurface === false ? 'Air' : 'Surface'}) reason=${quickOption.reason || 'ok'}`
+  );
 
   return {
     deliveryPincode: cleanPincode,
     paymentMethod: isCod ? 'COD' : 'PREPAID',
     itemsPrice,
     packageSpecs,
+    isLocalZone,
+    recommendedMode,
     options: {
       standard: standardOption,
-      quick: quickOption
+      quick: quickOption,
+      local: localOption
     },
+    hyperlocalReason: quickOption.reason || null,
     quickEligibility
   };
 }
@@ -269,7 +353,8 @@ async function computeShippingQuote({
  * Resolve selected shipping option strictly from backend-computed quote.
  */
 function pickVerifiedDeliveryOption(quote, requestedMode = 'standard') {
-  const mode = String(requestedMode || 'standard').toLowerCase() === 'quick' ? 'quick' : 'standard';
+  const rawMode = String(requestedMode || 'standard').toLowerCase();
+  const mode = rawMode === 'quick' ? 'quick' : rawMode === 'local' ? 'local' : 'standard';
 
   if (mode === 'quick') {
     if (!quote.options.quick?.available) {
@@ -280,6 +365,17 @@ function pickVerifiedDeliveryOption(quote, requestedMode = 'standard') {
       );
     }
     return quote.options.quick;
+  }
+
+  if (mode === 'local') {
+    if (!quote.options.local?.available) {
+      throw createHttpError(
+        400,
+        quote.options.local?.reason ||
+          'Local Store Delivery is unavailable for this address. Please choose Standard Delivery.'
+      );
+    }
+    return quote.options.local;
   }
 
   return quote.options.standard;

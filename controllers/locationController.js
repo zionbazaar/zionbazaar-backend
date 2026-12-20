@@ -1,7 +1,8 @@
-const LOCATION_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const LOCATION_CACHE_MAX_ENTRIES = 500;
+const LOCATION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const LOCATION_CACHE_MAX_ENTRIES = 1000;
 const NOMINATIM_USER_AGENT = 'ZionBazaarStore/1.0 (support@zionbazaar.in)';
 const INDIAN_PINCODE_REGEX = /^[1-9]\d{5}$/;
+const REVERSE_GEOCODE_TIMEOUT_MS = 5000;
 
 const locationCache = new Map();
 
@@ -189,7 +190,8 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     addr.house_number,
     addr.house_name,
     addr.building,
-    addr.residential,
+    addr.amenity,
+    addr.shop,
   ]);
   const roadBits = dedupeParts([
     addr.road,
@@ -197,31 +199,39 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     addr.footway,
     addr.path,
   ]);
-  const areaBits = dedupeParts([
+  const granularAreaBits = dedupeParts([
     addr.neighbourhood,
-    addr.suburb,
     addr.quarter,
+    addr.residential,
+    addr.suburb,
+  ]);
+  const fallbackAreaBits = dedupeParts([
+    addr.city_district,
     addr.locality,
     addr.hamlet,
     addr.village,
   ]);
+  const areaBits = granularAreaBits.length > 0 ? granularAreaBits : fallbackAreaBits;
 
   const rawLandmark = firstNonEmpty(
+    addr.landmark,
+    addr.attraction,
     addr.amenity,
     addr.shop,
-    addr.attraction,
-    addr.landmark,
     addr.commercial,
     addr.industrial
   );
   const area = firstNonEmpty(
     addr.neighbourhood,
-    addr.suburb,
-    addr.locality,
     addr.quarter,
+    addr.residential,
+    addr.suburb,
+    addr.road,
+    addr.city_district,
+    addr.hamlet,
+    addr.locality,
     addr.village,
     addr.town,
-    addr.city_district,
     addr.city,
     addr.state_district
   );
@@ -248,14 +258,23 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     addressLine1 = rawParts.slice(0, 2).join(', ');
   }
 
-  const line1Lower = addressLine1.toLowerCase();
+  const line1Segments = new Set(
+    addressLine1
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const cityLower = city.toLowerCase();
   const addressLine2 = areaBits
-    .filter((part) => !line1Lower.includes(part.toLowerCase()))
+    .filter((part) => {
+      const lower = part.toLowerCase();
+      return !line1Segments.has(lower) && (!cityLower || lower !== cityLower);
+    })
     .slice(0, 3)
     .join(', ');
 
   const landmark =
-    rawLandmark && !line1Lower.includes(rawLandmark.toLowerCase())
+    rawLandmark && !line1Segments.has(rawLandmark.toLowerCase())
       ? rawLandmark
       : '';
 
@@ -287,20 +306,25 @@ function normalizeBigDataCloudReverseResult(data, lat, lng) {
   const state = firstNonEmpty(data.principalSubdivision);
   const pincode = extractIndianPincode(data.postcode);
 
-  const informative = Array.isArray(data.localityInfo?.informative)
-    ? data.localityInfo.informative
+  const adminEntries = Array.isArray(data.localityInfo?.administrative)
+    ? [...data.localityInfo.administrative]
+        .sort((a, b) => Number(b?.order || 0) - Number(a?.order || 0))
         .map((entry) => firstNonEmpty(entry?.name))
-        .filter(
-          (name) =>
-            name &&
-            name.toLowerCase() !== 'india' &&
-            name.toLowerCase() !== state.toLowerCase()
-        )
+    : [];
+  const informative = Array.isArray(data.localityInfo?.informative)
+    ? data.localityInfo.informative.map((entry) => firstNonEmpty(entry?.name))
     : [];
 
-  const addressLine1 = firstNonEmpty(locality, informative[0], city);
+  const areaCandidates = dedupeParts([...informative, ...adminEntries]).filter(
+    (name) =>
+      name &&
+      name.toLowerCase() !== 'india' &&
+      name.toLowerCase() !== state.toLowerCase()
+  );
+
+  const addressLine1 = firstNonEmpty(locality, areaCandidates[0], city, state);
   const addressLine2 = dedupeParts([
-    informative[1],
+    areaCandidates.find((c) => c.toLowerCase() !== addressLine1.toLowerCase()),
     city && city.toLowerCase() !== addressLine1.toLowerCase() ? city : '',
   ]).join(', ');
 
@@ -312,11 +336,11 @@ function normalizeBigDataCloudReverseResult(data, lat, lng) {
     pincode,
   ]).join(', ');
 
-  if (!formattedAddress && !city && !state) return null;
+  if (!formattedAddress && !city && !state && !pincode) return null;
 
   return {
     formattedAddress,
-    area: (locality || city || state || 'Selected Location').slice(0, 120),
+    area: (locality || areaCandidates[0] || city || state || 'Selected Location').slice(0, 120),
     addressLine1: addressLine1.slice(0, 200),
     addressLine2: addressLine2.slice(0, 200),
     landmark: '',
@@ -326,6 +350,243 @@ function normalizeBigDataCloudReverseResult(data, lat, lng) {
     lat,
     lng,
   };
+}
+
+function normalizePhotonReverseResult(data, lat, lng) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.features) || data.features.length === 0) {
+    return null;
+  }
+
+  const props = data.features[0]?.properties;
+  if (!props || typeof props !== 'object') return null;
+
+  const rawName = firstNonEmpty(props.name);
+  const houseNumber = firstNonEmpty(props.housenumber);
+  const street = firstNonEmpty(props.street);
+  const locality = firstNonEmpty(props.locality);
+  const district = firstNonEmpty(props.district, props.suburb);
+  const pincode = extractIndianPincode(props.postcode);
+  const city = firstNonEmpty(
+    props.city,
+    props.town,
+    props.village,
+    props.county,
+    pincode ? '' : district
+  );
+  const state = firstNonEmpty(props.state);
+  const osmKey = String(props.osm_key || '').trim().toLowerCase();
+
+  const isDistinctFromCityStateStreet =
+    Boolean(rawName) &&
+    rawName.toLowerCase() !== city.toLowerCase() &&
+    rawName.toLowerCase() !== state.toLowerCase() &&
+    rawName.toLowerCase() !== street.toLowerCase();
+
+  const isPoiName =
+    isDistinctFromCityStateStreet &&
+    ['amenity', 'shop', 'building', 'office', 'tourism', 'leisure', 'healthcare', 'craft'].includes(osmKey);
+
+  const isAreaName = isDistinctFromCityStateStreet && !isPoiName;
+
+  const line1Parts = dedupeParts([
+    houseNumber,
+    isPoiName ? rawName : '',
+    street,
+  ]);
+  if (line1Parts.length === 0) {
+    line1Parts.push(...dedupeParts([locality, district, isAreaName ? rawName : '', city]));
+  }
+  const addressLine1 = line1Parts.join(', ');
+
+  const line1Segments = new Set(
+    addressLine1
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const cityLower = city.toLowerCase();
+  const areaCandidates = dedupeParts([
+    locality,
+    district,
+    isAreaName ? rawName : '',
+  ]);
+  const addressLine2 = areaCandidates
+    .filter((part) => {
+      const lower = part.toLowerCase();
+      return !line1Segments.has(lower) && (!cityLower || lower !== cityLower);
+    })
+    .slice(0, 3)
+    .join(', ');
+
+  const landmark =
+    isPoiName && !line1Segments.has(rawName.toLowerCase())
+      ? rawName
+      : '';
+
+  const area = firstNonEmpty(
+    locality,
+    district,
+    isAreaName ? rawName : '',
+    street,
+    isPoiName ? rawName : '',
+    city,
+    state
+  );
+
+  const formattedAddress = dedupeParts([
+    addressLine1,
+    addressLine2,
+    city,
+    state,
+    pincode,
+  ]).join(', ');
+
+  if (!formattedAddress && !city && !state && !pincode) return null;
+
+  return {
+    formattedAddress,
+    area: (area || city || 'Selected Location').slice(0, 120),
+    addressLine1: addressLine1.slice(0, 200),
+    addressLine2: addressLine2.slice(0, 200),
+    landmark: landmark.slice(0, 120),
+    city: city.slice(0, 80),
+    state: state.slice(0, 80),
+    pincode,
+    lat,
+    lng,
+  };
+}
+
+function normalizePhotonSearchItem(feature) {
+  const coords = feature?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const lng = Number(coords[0]);
+  const lat = Number(coords[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+
+  const props = feature.properties && typeof feature.properties === 'object' ? feature.properties : {};
+  const countryCode = String(props.countrycode || '').trim().toUpperCase();
+  const countryName = String(props.country || '').trim().toLowerCase();
+  if ((countryCode && countryCode !== 'IN') || (countryName && countryName !== 'india')) {
+    return null;
+  }
+
+  const city = firstNonEmpty(props.city, props.county, props.district);
+  const state = firstNonEmpty(props.state);
+  const pincode = extractIndianPincode(props.postcode);
+  const primaryText = firstNonEmpty(
+    props.name,
+    props.street,
+    props.locality,
+    props.district,
+    city,
+    state
+  );
+  if (!primaryText) return null;
+
+  const secondaryParts = dedupeParts([
+    props.street && props.street !== primaryText ? props.street : '',
+    props.locality && props.locality !== primaryText ? props.locality : '',
+    props.district && props.district !== primaryText ? props.district : '',
+    city && city !== primaryText ? city : '',
+    state,
+    pincode,
+  ]);
+  const secondaryText = secondaryParts.join(', ') || primaryText;
+  const displayName = dedupeParts([primaryText, ...secondaryParts]).join(', ');
+
+  return {
+    displayName,
+    primaryText,
+    secondaryText,
+    lat,
+    lng,
+    pincode,
+    city,
+    state,
+  };
+}
+
+async function fetchIndianPincodeDetails(pincode) {
+  const cleanPin = String(pincode || '').trim();
+  if (!INDIAN_PINCODE_REGEX.test(cleanPin)) return null;
+
+  const cacheKey = `pin:${cleanPin}`;
+  const cached = getCachedLocation(cacheKey);
+  if (cached) return cached;
+
+  const rawData = await fetchJsonWithTimeout(
+    `https://api.postalpincode.in/pincode/${encodeURIComponent(cleanPin)}`,
+    {
+      headers: { Accept: 'application/json' },
+      timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS,
+    }
+  );
+
+  const entry = Array.isArray(rawData) ? rawData[0] : null;
+  const postOffices = Array.isArray(entry?.PostOffice) ? entry.PostOffice : [];
+
+  if (!entry || entry.Status !== 'Success' || postOffices.length === 0) {
+    return null;
+  }
+
+  const primary = postOffices[0];
+  const district = firstNonEmpty(primary.District);
+  const state = firstNonEmpty(primary.State);
+  const city = firstNonEmpty(district, primary.Division, primary.Block);
+  const areas = dedupeParts(postOffices.map((po) => po?.Name));
+
+  const payload = {
+    pincode: cleanPin,
+    city,
+    district,
+    state,
+    areas,
+  };
+
+  setCachedLocation(cacheKey, payload);
+  return payload;
+}
+
+async function enrichResolvedLocationFromPincode(resolved) {
+  if (!resolved || typeof resolved !== 'object') return resolved;
+  const cleanPin = String(resolved.pincode || '').trim();
+  if (!INDIAN_PINCODE_REGEX.test(cleanPin)) return resolved;
+  if (resolved.city && resolved.state) return resolved;
+
+  try {
+    const pinInfo = await fetchIndianPincodeDetails(cleanPin);
+    if (!pinInfo) return resolved;
+
+    const city = firstNonEmpty(resolved.city, pinInfo.city, pinInfo.district).slice(0, 80);
+    const state = firstNonEmpty(resolved.state, pinInfo.state).slice(0, 80);
+    const area = (
+      resolved.area && resolved.area !== 'Selected Location'
+        ? resolved.area
+        : firstNonEmpty(pinInfo.areas?.[0], city, state, 'Selected Location')
+    ).slice(0, 120);
+    const addressLine1 = firstNonEmpty(resolved.addressLine1, area, city).slice(0, 200);
+    const formattedAddress =
+      dedupeParts([
+        addressLine1,
+        resolved.addressLine2,
+        city,
+        state,
+        cleanPin,
+      ]).join(', ') || resolved.formattedAddress;
+
+    return {
+      ...resolved,
+      area,
+      addressLine1,
+      city,
+      state,
+      formattedAddress,
+    };
+  } catch (err) {
+    console.warn('[LocationReverse] Pincode enrichment skipped:', err.message);
+    return resolved;
+  }
 }
 
 function normalizeNominatimSearchItem(item) {
@@ -435,7 +696,8 @@ exports.reverseGeocode = async (req, res, next) => {
     }
 
     const { lat, lng } = coords;
-    const cacheKey = `rev:${lat.toFixed(5)},${lng.toFixed(5)}`;
+    // Round to 4 decimal places (~11m) so nearby repeated pin checks hit cache cleanly
+    const cacheKey = `rev:${lat.toFixed(4)},${lng.toFixed(4)}`;
     const cached = getCachedLocation(cacheKey);
     if (cached) {
       return res.status(200).json({ success: true, ...cached });
@@ -450,7 +712,7 @@ exports.reverseGeocode = async (req, res, next) => {
           `https://maps.googleapis.com/maps/api/geocode/json` +
           `?latlng=${encodeURIComponent(lat)},${encodeURIComponent(lng)}` +
           `&key=${encodeURIComponent(googleApiKey)}&language=en`;
-        const gData = await fetchJsonWithTimeout(googleUrl, { timeoutMs: 8000 });
+        const gData = await fetchJsonWithTimeout(googleUrl, { timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS });
         if (gData?.status === 'OK' && Array.isArray(gData.results) && gData.results.length > 0) {
           resolved = normalizeGoogleReverseResult(gData.results[0], lat, lng);
         }
@@ -464,13 +726,13 @@ exports.reverseGeocode = async (req, res, next) => {
         const nominatimUrl =
           `https://nominatim.openstreetmap.org/reverse` +
           `?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}` +
-          `&addressdetails=1&accept-language=en`;
+          `&zoom=18&addressdetails=1&accept-language=en`;
         const nData = await fetchJsonWithTimeout(nominatimUrl, {
           headers: {
             'User-Agent': NOMINATIM_USER_AGENT,
             Accept: 'application/json',
           },
-          timeoutMs: 8000,
+          timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS,
         });
         resolved = normalizeNominatimReverseResult(nData, lat, lng);
       } catch (err) {
@@ -480,10 +742,28 @@ exports.reverseGeocode = async (req, res, next) => {
 
     if (!resolved) {
       try {
+        const photonUrl =
+          `https://photon.komoot.io/reverse` +
+          `?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&lang=en`;
+        const pData = await fetchJsonWithTimeout(photonUrl, {
+          headers: {
+            'User-Agent': NOMINATIM_USER_AGENT,
+            Accept: 'application/json',
+          },
+          timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS,
+        });
+        resolved = normalizePhotonReverseResult(pData, lat, lng);
+      } catch (err) {
+        console.warn('[LocationReverse] Photon fallback triggered:', err.message);
+      }
+    }
+
+    if (!resolved) {
+      try {
         const bdcUrl =
           `https://api.bigdatacloud.net/data/reverse-geocode-client` +
           `?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lng)}&localityLanguage=en`;
-        const bdcData = await fetchJsonWithTimeout(bdcUrl, { timeoutMs: 8000 });
+        const bdcData = await fetchJsonWithTimeout(bdcUrl, { timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS });
         resolved = normalizeBigDataCloudReverseResult(bdcData, lat, lng);
       } catch (err) {
         console.warn('[LocationReverse] BigDataCloud failed:', err.message);
@@ -496,6 +776,8 @@ exports.reverseGeocode = async (req, res, next) => {
         message: 'Unable to fetch address for these coordinates right now. Please enter address manually.',
       });
     }
+
+    resolved = await enrichResolvedLocationFromPincode(resolved);
 
     setCachedLocation(cacheKey, resolved);
     return res.status(200).json({ success: true, ...resolved });
@@ -546,6 +828,7 @@ exports.searchLocations = async (req, res, next) => {
     }
 
     if (results.length === 0) {
+      let nominatimFailed = false;
       try {
         const nominatimUrl =
           `https://nominatim.openstreetmap.org/search` +
@@ -555,17 +838,42 @@ exports.searchLocations = async (req, res, next) => {
             'User-Agent': NOMINATIM_USER_AGENT,
             Accept: 'application/json',
           },
-          timeoutMs: 8000,
+          timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS,
         });
         if (Array.isArray(nData)) {
           results = nData.map(normalizeNominatimSearchItem).filter(Boolean);
         }
       } catch (err) {
-        console.warn('[LocationSearch] Nominatim search failed:', err.message);
-        return res.status(502).json({
-          success: false,
-          message: 'Location search is temporarily unavailable. Please try again.',
-        });
+        nominatimFailed = true;
+        console.warn('[LocationSearch] Nominatim search fallback triggered:', err.message);
+      }
+
+      if (results.length === 0) {
+        try {
+          const photonSearchUrl =
+            `https://photon.komoot.io/api/?q=${encodeURIComponent(`${query} India`)}&limit=8&lang=en`;
+          const pData = await fetchJsonWithTimeout(photonSearchUrl, {
+            headers: {
+              'User-Agent': NOMINATIM_USER_AGENT,
+              Accept: 'application/json',
+            },
+            timeoutMs: REVERSE_GEOCODE_TIMEOUT_MS,
+          });
+          if (Array.isArray(pData?.features)) {
+            results = pData.features
+              .map(normalizePhotonSearchItem)
+              .filter(Boolean)
+              .slice(0, 6);
+          }
+        } catch (photonErr) {
+          console.warn('[LocationSearch] Photon search failed:', photonErr.message);
+          if (nominatimFailed) {
+            return res.status(502).json({
+              success: false,
+              message: 'Location search is temporarily unavailable. Please try again.',
+            });
+          }
+        }
       }
     }
 
@@ -590,21 +898,9 @@ exports.lookupPincode = async (req, res, next) => {
       });
     }
 
-    const cacheKey = `pin:${pincode}`;
-    const cached = getCachedLocation(cacheKey);
-    if (cached) {
-      return res.status(200).json({ success: true, ...cached });
-    }
-
-    let rawData;
+    let payload;
     try {
-      rawData = await fetchJsonWithTimeout(
-        `https://api.postalpincode.in/pincode/${encodeURIComponent(pincode)}`,
-        {
-          headers: { Accept: 'application/json' },
-          timeoutMs: 6000,
-        }
-      );
+      payload = await fetchIndianPincodeDetails(pincode);
     } catch (err) {
       console.warn('[PincodeLookup] PostalPincode lookup failed:', err.message);
       return res.status(502).json({
@@ -613,31 +909,13 @@ exports.lookupPincode = async (req, res, next) => {
       });
     }
 
-    const entry = Array.isArray(rawData) ? rawData[0] : null;
-    const postOffices = Array.isArray(entry?.PostOffice) ? entry.PostOffice : [];
-
-    if (!entry || entry.Status !== 'Success' || postOffices.length === 0) {
+    if (!payload) {
       return res.status(404).json({
         success: false,
         message: 'No location details found for this pincode.',
       });
     }
 
-    const primary = postOffices[0];
-    const district = firstNonEmpty(primary.District);
-    const state = firstNonEmpty(primary.State);
-    const city = firstNonEmpty(district, primary.Division, primary.Block);
-    const areas = dedupeParts(postOffices.map((po) => po?.Name));
-
-    const payload = {
-      pincode,
-      city,
-      district,
-      state,
-      areas,
-    };
-
-    setCachedLocation(cacheKey, payload);
     return res.status(200).json({ success: true, ...payload });
   } catch (error) {
     next(error);
@@ -649,6 +927,8 @@ exports._testHelpers = {
   parseLatLng,
   extractIndianPincode,
   normalizeNominatimReverseResult,
+  normalizePhotonReverseResult,
   normalizeGoogleReverseResult,
   normalizeBigDataCloudReverseResult,
+  enrichResolvedLocationFromPincode,
 };

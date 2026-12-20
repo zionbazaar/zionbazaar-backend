@@ -45,7 +45,7 @@ const orderSchema = new mongoose.Schema({
   deliveredAt: Date,
   trackingNumber: String,
   trackingProvider: String,
-  deliveryMode: { type: String, enum: ['standard', 'quick'], default: 'standard' },
+  deliveryMode: { type: String, enum: ['standard', 'quick', 'local'], default: 'standard' },
   courierId: { type: mongoose.Schema.Types.Mixed },
   courierName: { type: String, default: '' },
   estimatedDelivery: { type: String, default: '' },

@@ -22,10 +22,8 @@ const { protect } = require('../middleware/auth');
 const {
   loginLimiter,
   registerLimiter,
-  googleAuthLimiter,
-  phoneUpdateLimiter,
-  otpEmailLimiter,
-  otpIpCeilingLimiter,
+  forgotPasswordLimiter,
+  resetPasswordLimiter,
 } = require('../middleware/rateLimiters');
 
 const ALLOWED_AVATAR_MIMES = new Set([
@@ -88,10 +86,10 @@ router.delete('/addresses/:addressId', protect, deleteAddress);
 
 router.post('/register', registerLimiter, register);
 router.post('/login', loginLimiter, login);
-router.post('/forgot-password', otpIpCeilingLimiter, otpEmailLimiter, forgotPassword);
-router.post('/verify-reset-otp', otpIpCeilingLimiter, otpEmailLimiter, verifyResetOtp);
-router.post('/reset-password', otpIpCeilingLimiter, otpEmailLimiter, resetPassword);
-router.post('/google', googleAuthLimiter, googleAuth);
-router.put('/phone', protect, phoneUpdateLimiter, updatePhone);
+router.post('/forgot-password', forgotPasswordLimiter, forgotPassword);
+router.post('/verify-reset-otp', verifyResetOtp);
+router.post('/reset-password', resetPasswordLimiter, resetPassword);
+router.post('/google', googleAuth);
+router.put('/phone', protect, updatePhone);
 
 module.exports = router;

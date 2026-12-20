@@ -6,9 +6,6 @@ const morgan = require("morgan");
 const path = require("path");
 require("dotenv").config();
 
-// Import Rate Limiters
-const { globalApiLimiter, adminLimiter } = require("./middleware/rateLimiters");
-
 // Import DB Connection & Config
 const connectDB = require("./config/db");
 const configureCloudinary = require("./config/cloudinary");
@@ -54,13 +51,13 @@ app.use(helmet());
 app.use(cors());
 
 // ---------------------------
-// Rate Limiting
+// Rate Limiting Architecture
 // ---------------------------
-// Generous global API limiter (skips public read-only catalog/config GETs, auth routes with smart limiters, admin, and webhooks)
-app.use("/api", globalApiLimiter);
-
-// Higher limit specifically for admin routes to prevent accidental lockouts during heavy admin operations
-app.use("/api/admin", adminLimiter);
+// IMPORTANT: Never mount global or low-threshold IP rate limiters on /api/*, shopping,
+// cart, wishlist, shipping, location, profile, order, CMS, or admin routes.
+// Indian mobile carriers (Jio/Airtel CGNAT) share public IPs across hundreds of shoppers,
+// so global IP limits trigger false-positive 429 "Too many attempts right now" errors.
+// Abuse protection is confined strictly to the 4 sensitive auth routes in routes/auth.js.
 
 // ---------------------------
 // Body Parsers

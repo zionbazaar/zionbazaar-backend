@@ -10,8 +10,29 @@ const {
   isProductPubliclyVisible,
   getCachedComplianceState
 } = require('../utils/productCompliance');
+const responseCache = require('../utils/responseCache');
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
+const PUBLIC_PRODUCT_LIST_PROJECTION =
+  '-reviews -specGroups -specHighlights -specCompliance -specDisplay -keyFeatures -inTheBox -specifications';
 
 const isVerifiedAdminRequest = (req) => Boolean(req.user && req.user.role === 'admin');
+
+function buildProductListCacheKey(reqQuery = {}) {
+  const normStr = (val) => (val !== undefined && val !== null ? String(val).trim().toLowerCase() : '');
+  return `${responseCache.CACHE_PREFIXES.PRODUCTS}list:${JSON.stringify({
+    c: normStr(reqQuery.category),
+    min: reqQuery.minPrice !== undefined && reqQuery.minPrice !== '' ? String(reqQuery.minPrice).trim() : '',
+    max: reqQuery.maxPrice !== undefined && reqQuery.maxPrice !== '' ? String(reqQuery.maxPrice).trim() : '',
+    q: normStr(reqQuery.search),
+    s: reqQuery.sort !== undefined && reqQuery.sort !== null ? String(reqQuery.sort).trim() : '',
+    f1: normStr(reqQuery.isFeatured),
+    f2: normStr(reqQuery.featured),
+    h: normStr(reqQuery.home),
+    p: reqQuery.page !== undefined ? Math.max(1, Number(reqQuery.page) || 1) : 'none',
+    l: reqQuery.limit !== undefined ? Math.max(1, Number(reqQuery.limit) || 12) : 'default'
+  })}`;
+}
 
 function recalculateProductRatings(product) {
   const visibleReviews = (product?.reviews || []).filter((r) => r && r.isHidden !== true);
@@ -48,6 +69,18 @@ exports.getProducts = async (req, res, next) => {
     const isAdmin = isVerifiedAdminRequest(req);
     const wantsHidden = String(includeHidden || '').toLowerCase() === 'true';
     const canIncludeHidden = isAdmin && wantsHidden;
+    const listProjection = canIncludeHidden ? '-reviews' : PUBLIC_PRODUCT_LIST_PROJECTION;
+    const listCacheKey = canIncludeHidden ? null : buildProductListCacheKey(req.query);
+
+    if (canIncludeHidden) {
+      res.set('Cache-Control', 'private, no-store');
+    } else {
+      res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+      const cached = responseCache.get(listCacheKey);
+      if (cached) {
+        return res.status(200).json(cached);
+      }
+    }
 
     let query = canIncludeHidden
       ? {}
@@ -88,7 +121,7 @@ exports.getProducts = async (req, res, next) => {
 
         if (orderedPinnedIds.length > 0) {
           const pinnedQuery = { ...query, _id: { $in: orderedPinnedIds } };
-          const matchingDocs = await Product.find(pinnedQuery).select('-reviews');
+          const matchingDocs = await Product.find(pinnedQuery).select(listProjection).lean();
           const byId = new Map(matchingDocs.map((doc) => [String(doc._id), doc]));
           const orderedVisible = orderedPinnedIds
             .map((id) => byId.get(id))
@@ -100,14 +133,18 @@ exports.getProducts = async (req, res, next) => {
           const effectiveLimit = Math.min(requestedLimit, configuredLimit);
           const limited = orderedVisible.slice(0, effectiveLimit);
 
-          return res.status(200).json({
+          const payload = {
             success: true,
             count: limited.length,
             total: limited.length,
             pages: 1,
             currentPage: 1,
             products: limited
-          });
+          };
+          if (listCacheKey) {
+            responseCache.set(listCacheKey, payload, responseCache.CACHE_TTLS_MS.PRODUCTS);
+          }
+          return res.status(200).json(payload);
         }
       }
     }
@@ -151,9 +188,22 @@ exports.getProducts = async (req, res, next) => {
     else if (sort === 'popular') sortOption.sold = -1;
     else sortOption.createdAt = -1;
 
-    const products = await Product.find(query).sort(sortOption).skip(skip).limit(limitNum).select('-reviews');
-    const total = await Product.countDocuments(query);
-    res.status(200).json({ success: true, count: products.length, total, pages: Math.ceil(total / limitNum), currentPage: pageNum, products });
+    const [products, total] = await Promise.all([
+      Product.find(query).sort(sortOption).skip(skip).limit(limitNum).select(listProjection).lean(),
+      Product.countDocuments(query)
+    ]);
+    const payload = {
+      success: true,
+      count: products.length,
+      total,
+      pages: Math.ceil(total / limitNum),
+      currentPage: pageNum,
+      products
+    };
+    if (listCacheKey) {
+      responseCache.set(listCacheKey, payload, responseCache.CACHE_TTLS_MS.PRODUCTS);
+    }
+    res.status(200).json(payload);
   } catch (error) { next(error); }
 };
 
@@ -162,21 +212,39 @@ exports.getProduct = async (req, res, next) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
-    const product = await Product.findById(req.params.id).populate('reviews.user', 'name avatar');
     const isAdmin = isVerifiedAdminRequest(req);
+    const detailCacheKey = isAdmin ? null : `${responseCache.CACHE_PREFIXES.PRODUCTS}detail:${req.params.id}`;
+    if (isAdmin) {
+      res.set('Cache-Control', 'private, no-store');
+    } else {
+      res.set(
+        'Cache-Control',
+        req.headers.authorization ? 'private, no-cache' : PUBLIC_CACHE_CONTROL
+      );
+      const cached = responseCache.get(detailCacheKey);
+      if (cached) {
+        return res.status(200).json(cached);
+      }
+    }
+
+    const product = await Product.findById(req.params.id).populate('reviews.user', 'name avatar').lean();
     if (!product || (!isAdmin && !(await isProductPubliclyVisible(product)))) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
     const wantsHiddenReviews = String(req.query?.includeHidden || '').toLowerCase() === 'true';
     const includeHiddenReviews = isAdmin && wantsHiddenReviews;
-    const productObj = typeof product.toObject === 'function' ? product.toObject() : { ...product };
+    const productObj = { ...product };
     if (!includeHiddenReviews) {
       productObj.reviews = (productObj.reviews || []).filter((r) => r && r.isHidden !== true);
       recalculateProductRatings(productObj);
     }
 
-    res.status(200).json({ success: true, product: productObj });
+    const payload = { success: true, product: productObj };
+    if (detailCacheKey) {
+      responseCache.set(detailCacheKey, payload, responseCache.CACHE_TTLS_MS.PRODUCTS);
+    }
+    res.status(200).json(payload);
   } catch (error) { next(error); }
 };
 
@@ -186,13 +254,13 @@ const normalizeProductShippingSpecs = (payload = {}, existing = null) => {
     return Number.isFinite(num) && num > 0 ? num : fallback;
   };
 
-  const weight = safePositive(payload.weight ?? existing?.weight, 0.5);
-  const length = safePositive(payload.length ?? payload.dimensions?.length ?? existing?.length ?? existing?.dimensions?.length, 15);
+  const weight = safePositive(payload.weight ?? existing?.weight, 0.2);
+  const length = safePositive(payload.length ?? payload.dimensions?.length ?? existing?.length ?? existing?.dimensions?.length, 10);
   const breadth = safePositive(
     payload.breadth ?? payload.width ?? payload.dimensions?.breadth ?? payload.dimensions?.width ?? existing?.breadth ?? existing?.dimensions?.width,
-    15
+    10
   );
-  const height = safePositive(payload.height ?? payload.dimensions?.height ?? existing?.height ?? existing?.dimensions?.height, 10);
+  const height = safePositive(payload.height ?? payload.dimensions?.height ?? existing?.height ?? existing?.dimensions?.height, 5);
 
   return {
     ...payload,
@@ -215,6 +283,7 @@ exports.createProduct = async (req, res, next) => {
     normalizedBody.createdBy = req.user.id;
     normalizedBody.isHidden = typeof req.body?.isHidden === 'boolean' ? req.body.isHidden : false;
     const product = await Product.create(normalizedBody);
+    responseCache.invalidateProductCaches();
     res.status(201).json({ success: true, message: 'Product created', product });
   } catch (error) { next(error); }
 };
@@ -235,6 +304,7 @@ exports.updateProduct = async (req, res, next) => {
       delete normalizedBody.isHidden;
     }
     product = await Product.findByIdAndUpdate(req.params.id, normalizedBody, { new: true, runValidators: true });
+    responseCache.invalidateProductCaches({ includeStorefront: true });
     res.status(200).json({ success: true, message: 'Product updated', product });
   } catch (error) { next(error); }
 };
@@ -275,6 +345,7 @@ exports.updateProductVisibility = async (req, res, next) => {
       { $set: { isHidden: nextHidden } },
       { new: true, runValidators: true }
     );
+    responseCache.invalidateProductCaches({ includeStorefront: true });
 
     res.status(200).json({
       success: true,
@@ -294,6 +365,7 @@ exports.deleteProduct = async (req, res, next) => {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
     await product.deleteOne();
+    responseCache.invalidateProductCaches({ includeStorefront: true });
     res.status(200).json({ success: true, message: 'Product deleted' });
   } catch (error) { next(error); }
 };
@@ -344,6 +416,7 @@ exports.createProductReview = async (req, res, next) => {
         recalculateProductRatings(product);
 
         await product.save();
+        responseCache.invalidateProductCaches();
 
         res.status(201).json({ success: true, message: 'Review added' });
     } catch (error) {

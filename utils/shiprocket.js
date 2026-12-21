@@ -1,9 +1,14 @@
+const { calculateParcelSpecs } = require('./parcelCalculator');
+
 const SHIPROCKET_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
 const DEFAULT_LOCAL_RADIUS_KM = 15;
 const DEFAULT_LOCAL_STORE_RADIUS_KM = 8;
 const DEFAULT_LOCAL_DELIVERY_FEE = 40;
 const REQUEST_TIMEOUT_MS = 15000;
-const SERVICEABILITY_TIMEOUT_MS = 10000;
+const STANDARD_SERVICEABILITY_TIMEOUT_MS = 4500;
+const HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS = 4000;
+const PROACTIVE_TOKEN_REFRESH_MS = 60 * 60 * 1000;
+const SERVICEABILITY_TIMEOUT_MS = STANDARD_SERVICEABILITY_TIMEOUT_MS;
 
 // In-memory token cache
 let cachedToken = null;
@@ -121,6 +126,10 @@ function invalidateShiprocketToken() {
  */
 async function getShiprocketToken(forceRefresh = false, timeoutMs = REQUEST_TIMEOUT_MS) {
   if (!forceRefresh && cachedToken && Date.now() < cachedTokenExpiry) {
+    // Proactively refresh token in the background when close to expiry so live quotes never wait on auth login
+    if (cachedTokenExpiry - Date.now() < PROACTIVE_TOKEN_REFRESH_MS && !inFlightAuthPromise) {
+      getShiprocketToken(true, REQUEST_TIMEOUT_MS).catch(() => {});
+    }
     return cachedToken;
   }
 
@@ -248,27 +257,40 @@ async function shiprocketRequest(path, options = {}, retryOn401 = true) {
 /**
  * Determine whether a delivery target qualifies for Local Fast (hyperlocal) lookup.
  */
-function checkLocalQuickEligibility({ deliveryPincode, deliveryLat, deliveryLng }) {
+function checkLocalQuickEligibility({
+  deliveryPincode,
+  deliveryLat,
+  deliveryLng,
+  localPincodesOverride = null,
+  localRadiusKmOverride = null
+}) {
   const config = getShiprocketConfig();
   const lat = parseCoordinate(deliveryLat);
   const lng = parseCoordinate(deliveryLng);
   const hasDeliveryCoords = isValidCoordinatePair(lat, lng);
   const hasPickupCoords = isValidCoordinatePair(config.pickupLat, config.pickupLng);
-  const pincodeMatch = config.localPincodes.includes(String(deliveryPincode || '').trim());
+  const effectiveLocalPincodes = Array.isArray(localPincodesOverride)
+    ? localPincodesOverride
+    : config.localPincodes;
+  const effectiveRadiusKm =
+    Number.isFinite(Number(localRadiusKmOverride)) && Number(localRadiusKmOverride) > 0
+      ? Number(localRadiusKmOverride)
+      : config.localRadiusKm;
+  const pincodeMatch = effectiveLocalPincodes.includes(String(deliveryPincode || '').trim());
 
   let distanceKm = null;
   if (hasDeliveryCoords && hasPickupCoords) {
     distanceKm = calculateDistanceKm(config.pickupLat, config.pickupLng, lat, lng);
-    const withinRadius = distanceKm <= config.localRadiusKm;
+    const withinRadius = distanceKm <= effectiveRadiusKm;
     return {
       eligible: withinRadius || pincodeMatch,
       distanceKm: Number(distanceKm.toFixed(2)),
-      radiusKm: config.localRadiusKm,
+      radiusKm: effectiveRadiusKm,
       hasDeliveryCoords,
       hasPickupCoords,
       reason: withinRadius || pincodeMatch
         ? null
-        : `Outside ${config.localRadiusKm} km local delivery radius (${distanceKm.toFixed(1)} km away)`
+        : `Outside ${effectiveRadiusKm} km local delivery radius (${distanceKm.toFixed(1)} km away)`
     };
   }
 
@@ -276,7 +298,7 @@ function checkLocalQuickEligibility({ deliveryPincode, deliveryLat, deliveryLng 
     return {
       eligible: true,
       distanceKm: null,
-      radiusKm: config.localRadiusKm,
+      radiusKm: effectiveRadiusKm,
       hasDeliveryCoords,
       hasPickupCoords,
       reason: null
@@ -286,7 +308,7 @@ function checkLocalQuickEligibility({ deliveryPincode, deliveryLat, deliveryLng 
   return {
     eligible: false,
     distanceKm: null,
-    radiusKm: config.localRadiusKm,
+    radiusKm: effectiveRadiusKm,
     hasDeliveryCoords,
     hasPickupCoords,
     reason: !hasPickupCoords
@@ -330,7 +352,7 @@ function isHyperlocalCourier(courier) {
   if (mode === 'hyperlocal' || mode === 'quick') return true;
   const name = getCourierName(courier);
   if (
-    /\b(porter|borzo|shadowfax\s*local|dunzo|ola|uber|loadshare|flash|wefast|pidge|zypp|shiprocket\s*quick|rapido)\b/i.test(
+    /\b(porter|borzo|shadowfax\s*local|dunzo|ola|uber|loadshare|wefast|pidge|zypp|shiprocket\s*quick|rapido)\b/i.test(
       name
     )
   ) {
@@ -341,8 +363,7 @@ function isHyperlocalCourier(courier) {
     courier.is_hyperlocal !== 0 &&
     courier.is_surface !== true &&
     courier.is_surface !== 1 &&
-    (String(courier.estimated_delivery_days || '').trim() === '0' ||
-      /\b(mins?|minutes?|hrs?|hours?|same[- ]?day)\b/i.test(String(courier.etd || '')))
+    /\b\d+\s*(?:mins?|minutes?|hrs?|hours?)\b/i.test(String(courier.etd || ''))
   ) {
     return true;
   }
@@ -351,6 +372,26 @@ function isHyperlocalCourier(courier) {
 
 function isAirCourier(courier) {
   if (!courier || typeof courier !== 'object') return false;
+  const name = getCourierName(courier);
+  const modeStr = String(courier.mode ?? '').trim().toLowerCase();
+
+  if (/\bair\b/i.test(name)) {
+    return true;
+  }
+  if (modeStr === '1' || modeStr === 'air') {
+    return true;
+  }
+  if (/\bsurface\b/i.test(name)) {
+    return false;
+  }
+  if (
+    courier.is_surface === true ||
+    courier.is_surface === 1 ||
+    String(courier.is_surface).trim().toLowerCase() === 'true' ||
+    String(courier.is_surface).trim() === '1'
+  ) {
+    return false;
+  }
   if (
     courier.is_surface === false ||
     courier.is_surface === 0 ||
@@ -359,36 +400,106 @@ function isAirCourier(courier) {
   ) {
     return true;
   }
-  const modeStr = String(courier.mode ?? '').trim().toLowerCase();
-  if (modeStr === '1' || modeStr === 'air') {
-    return true;
+  if (modeStr === '0' || modeStr === 'surface') {
+    return false;
   }
-  const name = getCourierName(courier);
-  return /\bair\b/i.test(name);
+  if ((parseFiniteNumber(courier.surface_max_weight) ?? 0) > 0) {
+    return false;
+  }
+  return false;
+}
+
+function extractCourierRateParts(courier, isCod = false) {
+  if (!courier || typeof courier !== 'object') return null;
+  const freightRaw = parseFiniteNumber(courier.freight_charge);
+  const altFreight = parseFiniteNumber(
+    courier.shipping_charge ?? courier.estimated_rate ?? courier.total_charge
+  );
+  const freight = freightRaw !== null ? Math.max(0, freightRaw) : (altFreight !== null ? Math.max(0, altFreight) : 0);
+  const codRaw = parseFiniteNumber(courier.cod_charges);
+  const codCharges = isCod && codRaw !== null ? Math.max(0, codRaw) : 0;
+  const rawRateVal = parseFiniteNumber(courier.rate);
+  const rawRate = rawRateVal !== null ? Math.max(0, rawRateVal) : 0;
+
+  if (rawRateVal === null && freightRaw === null && altFreight === null) {
+    return null;
+  }
+
+  // In Shiprocket API, `rate` ALREADY includes `freight + codCharges` when cod=1.
+  // Never add `rawRate + freight` or `rawRate + codCharges`.
+  const liveTotalRate = rawRate > 0 ? Math.ceil(rawRate) : Math.ceil(freight + codCharges);
+  const liveBaseFreight = freight > 0 ? Math.ceil(freight) : Math.max(0, Math.ceil(rawRate - codCharges));
+
+  return {
+    liveTotalRate,
+    liveBaseFreight,
+    codCharges: Math.ceil(codCharges)
+  };
 }
 
 function computeCourierTotalCost(courier, isCod = false) {
-  if (!courier || typeof courier !== 'object') return null;
-  const rateVal = parseFiniteNumber(courier.rate);
-  const freightVal = parseFiniteNumber(courier.freight_charge);
-  const altVal = parseFiniteNumber(
-    courier.shipping_charge ?? courier.estimated_rate ?? courier.total_charge
-  );
-  const baseRate = rateVal !== null ? rateVal : (freightVal !== null ? freightVal : altVal);
-  if (baseRate === null || baseRate < 0) return null;
+  const parts = extractCourierRateParts(courier, isCod);
+  return parts ? parts.liveTotalRate : null;
+}
 
-  const codCharge = isCod ? Math.max(0, Number(courier.cod_charges || 0) || 0) : 0;
-  // Shiprocket's live `rate` already equals freight + cod_charges when both are returned;
-  // avoid double-counting cod_charges while still adding cod_charges when rate is base freight.
-  const rateAlreadyIncludesCod =
-    isCod &&
-    codCharge > 0 &&
-    rateVal !== null &&
-    freightVal !== null &&
-    rateVal >= freightVal + codCharge - 0.05;
+function classifyAndSummarizeCouriers(couriers = [], isCod = false, distanceKm = null) {
+  const valid = (Array.isArray(couriers) ? couriers : []).filter((c) => isUnblockedValidCourier(c, isCod));
+  const hyperlocalPool = valid.filter((c) => isHyperlocalCourier(c));
+  const nonHyperlocal = valid.filter((c) => !isHyperlocalCourier(c));
+  const airPool = nonHyperlocal.filter((c) => isAirCourier(c));
+  const surfacePool = nonHyperlocal.filter((c) => !isAirCourier(c));
 
-  const total = rateAlreadyIncludesCod ? baseRate : baseRate + codCharge;
-  return Number(total.toFixed(2));
+  const sortedQuick = sortCouriersByCostAndQuality(hyperlocalPool, isCod);
+  const sortedSurface = sortCouriersByCostAndQuality(surfacePool, isCod);
+  const sortedAir = sortCouriersByCostAndQuality(airPool, isCod);
+
+  const normalizeEntry = (courier, transportMode) => {
+    if (!courier) return null;
+    const parts = extractCourierRateParts(courier, isCod);
+    const courierId = courier.courier_company_id ?? courier.id ?? null;
+    const courierName = getCourierName(courier) || 'Shiprocket Courier';
+    const etdRaw = courier.etd || '';
+    const days = courier.estimated_delivery_days;
+    let estimatedDelivery;
+    if (transportMode === 'quick') {
+      estimatedDelivery = etdRaw ? `Same-Day (${etdRaw})` : 'Same-Day Delivery';
+    } else if (days && etdRaw) {
+      estimatedDelivery = `${days} Days (${etdRaw})`;
+    } else if (etdRaw) {
+      estimatedDelivery = String(etdRaw);
+    } else if (days) {
+      estimatedDelivery = `${days} Days`;
+    } else {
+      estimatedDelivery = transportMode === 'air' ? '1–3 Days' : '3–6 Days';
+    }
+
+    return {
+      available: true,
+      mode: transportMode === 'quick' ? 'quick' : 'standard',
+      transportMode,
+      isSurface: transportMode === 'surface',
+      courierId,
+      courierName,
+      liveTotalRate: parts.liveTotalRate,
+      liveBaseFreight: parts.liveBaseFreight,
+      codCharges: parts.codCharges,
+      shippingCharge: parts.liveTotalRate,
+      estimatedDelivery,
+      etd: etdRaw || estimatedDelivery,
+      rating: parseFiniteNumber(courier.rating) ?? 0,
+      ...(distanceKm !== null ? { distanceKm } : {})
+    };
+  };
+
+  return {
+    cheapestQuick: sortedQuick.length > 0 ? normalizeEntry(sortedQuick[0], 'quick') : null,
+    cheapestSurface: sortedSurface.length > 0 ? normalizeEntry(sortedSurface[0], 'surface') : null,
+    cheapestAir: sortedAir.length > 0 ? normalizeEntry(sortedAir[0], 'air') : null,
+    quickCount: sortedQuick.length,
+    surfaceCount: sortedSurface.length,
+    airCount: sortedAir.length,
+    totalValidCount: valid.length
+  };
 }
 
 function isUnblockedValidCourier(courier, isCod = false) {
@@ -524,6 +635,57 @@ function formatCourierOption(courier, mode = 'standard', distanceKm = null, isCo
 }
 
 /**
+ * Query Shiprocket standard All-India courier serviceability returning BOTH cheapest Surface and cheapest Air.
+ */
+async function getDualServiceability({
+  deliveryPincode,
+  weight = 0.5,
+  length = 10,
+  breadth = 10,
+  height = 5,
+  isCod = false,
+  declaredValue = null,
+  timeoutMs = STANDARD_SERVICEABILITY_TIMEOUT_MS
+}) {
+  const config = getShiprocketConfig();
+  if (!config.pickupPincode) {
+    throw new Error('SHIPROCKET_PICKUP_PINCODE is not configured');
+  }
+
+  const parcelWeight = Math.max(0.5, Number(Number(weight || 0.5).toFixed(2)));
+  const params = new URLSearchParams({
+    pickup_postcode: config.pickupPincode,
+    delivery_postcode: String(deliveryPincode).trim(),
+    weight: String(parcelWeight),
+    cod: isCod ? '1' : '0',
+    length: String(Math.max(1, Number(length) || 10)),
+    breadth: String(Math.max(1, Number(breadth) || 10)),
+    height: String(Math.max(1, Number(height) || 5))
+  });
+  if (Number.isFinite(Number(declaredValue)) && Number(declaredValue) > 0) {
+    params.set('declared_value', String(Math.round(Number(declaredValue))));
+  }
+
+  const effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || STANDARD_SERVICEABILITY_TIMEOUT_MS);
+  const data = await shiprocketRequest(`/courier/serviceability/?${params.toString()}`, {
+    method: 'GET',
+    timeoutMs: effectiveTimeoutMs
+  });
+
+  const couriers = data?.data?.available_courier_companies || [];
+  const summary = classifyAndSummarizeCouriers(couriers, isCod, null);
+
+  console.log(
+    `[Shiprocket Quote] pickup=${config.pickupPincode} delivery=${String(deliveryPincode).trim()} weightKg=${parcelWeight} cod=${isCod ? 1 : 0} totalCouriers=${couriers.length} surfaceCount=${summary.surfaceCount} airCount=${summary.airCount} cheapestSurface=${summary.cheapestSurface?.liveTotalRate ?? 'none'} cheapestAir=${summary.cheapestAir?.liveTotalRate ?? 'none'}`
+  );
+
+  return {
+    available: Boolean(summary.cheapestSurface || summary.cheapestAir || summary.cheapestQuick),
+    ...summary
+  };
+}
+
+/**
  * Query Shiprocket standard All-India courier serviceability (Surface preferred over Air).
  */
 async function getStandardServiceability({
@@ -532,52 +694,20 @@ async function getStandardServiceability({
   length = 15,
   breadth = 15,
   height = 10,
-  isCod = false
+  isCod = false,
+  declaredValue = null
 }) {
-  const config = getShiprocketConfig();
-  if (!config.pickupPincode) {
-    throw new Error('SHIPROCKET_PICKUP_PINCODE is not configured');
-  }
-
-  const params = new URLSearchParams({
-    pickup_postcode: config.pickupPincode,
-    delivery_postcode: String(deliveryPincode).trim(),
-    weight: String(Math.max(0.1, Number(weight) || 0.5)),
-    cod: isCod ? '1' : '0',
-    length: String(Math.max(1, Number(length) || 15)),
-    breadth: String(Math.max(1, Number(breadth) || 15)),
-    height: String(Math.max(1, Number(height) || 10))
+  const dual = await getDualServiceability({
+    deliveryPincode,
+    weight,
+    length,
+    breadth,
+    height,
+    isCod,
+    declaredValue
   });
 
-  const data = await shiprocketRequest(`/courier/serviceability/?${params.toString()}`, {
-    method: 'GET',
-    timeoutMs: SERVICEABILITY_TIMEOUT_MS
-  });
-
-  const couriers = data?.data?.available_courier_companies || [];
-  const validNonHyperlocal = couriers.filter(
-    (c) => isUnblockedValidCourier(c, isCod) && !isHyperlocalCourier(c)
-  );
-  const surfaceCouriers = validNonHyperlocal.filter((c) => !isAirCourier(c));
-  const airCouriers = validNonHyperlocal.filter((c) => isAirCourier(c));
-  const best = selectBestCourier(couriers, { preferHyperlocal: false, isCod });
-
-  const lowestSurface = surfaceCouriers.length > 0
-    ? computeCourierTotalCost(sortCouriersByCostAndQuality(surfaceCouriers, isCod)[0], isCod)
-    : null;
-  const lowestAir = airCouriers.length > 0
-    ? computeCourierTotalCost(sortCouriersByCostAndQuality(airCouriers, isCod)[0], isCod)
-    : null;
-  const modeFlags = Array.from(
-    new Set(
-      validNonHyperlocal.map((c) => `${c.mode ?? 'na'}:${c.is_surface ?? 'na'}`)
-    )
-  ).join(',');
-
-  console.log(
-    `[Shiprocket Standard] pincode=${String(deliveryPincode).trim()} total=${couriers.length} nonHyperlocal=${validNonHyperlocal.length} surfaceCount=${surfaceCouriers.length} airCount=${airCouriers.length} lowestSurface=${lowestSurface ?? 'none'} lowestAir=${lowestAir ?? 'none'} modes=[${modeFlags}]`
-  );
-
+  const best = dual.cheapestSurface || dual.cheapestAir;
   if (!best) {
     return {
       available: false,
@@ -590,15 +720,18 @@ async function getStandardServiceability({
 
   return {
     available: true,
-    courier: formatCourierOption(best, 'standard', null, isCod),
-    couriersCount: validNonHyperlocal.length,
-    surfaceCount: surfaceCouriers.length,
-    airCount: airCouriers.length
+    courier: {
+      ...best,
+      label: best.isSurface ? 'Standard Delivery (Surface)' : 'Standard Delivery (Air)'
+    },
+    couriersCount: dual.surfaceCount + dual.airCount,
+    surfaceCount: dual.surfaceCount,
+    airCount: dual.airCount
   };
 }
 
 /**
- * Query Shiprocket Hyperlocal / Quick serviceability with strict 10s deadline & graceful handling.
+ * Query Shiprocket Hyperlocal / Quick serviceability with strict 4.0s deadline & graceful handling.
  */
 async function getHyperlocalServiceability({
   deliveryPincode,
@@ -608,12 +741,18 @@ async function getHyperlocalServiceability({
   length = 15,
   breadth = 15,
   height = 10,
-  isCod = false
+  isCod = false,
+  declaredValue = null,
+  localPincodesOverride = null,
+  localRadiusKmOverride = null,
+  timeoutMs = HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS
 }) {
   const eligibility = checkLocalQuickEligibility({
     deliveryPincode,
     deliveryLat,
-    deliveryLng
+    deliveryLng,
+    localPincodesOverride,
+    localRadiusKmOverride
   });
 
   if (!eligibility.eligible) {
@@ -639,7 +778,8 @@ async function getHyperlocalServiceability({
     };
   }
 
-  const deadline = Date.now() + SERVICEABILITY_TIMEOUT_MS;
+  const boundedTimeoutMs = Math.max(1000, Number(timeoutMs) || HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS);
+  const deadline = Date.now() + boundedTimeoutMs;
   const buildParams = (codFlag) => {
     const params = new URLSearchParams({
       pickup_postcode: config.pickupPincode,
@@ -647,10 +787,13 @@ async function getHyperlocalServiceability({
       weight: String(Math.max(0.1, Number(weight) || 0.5)),
       cod: codFlag ? '1' : '0',
       is_new_hyperlocal: '1',
-      length: String(Math.max(1, Number(length) || 15)),
-      breadth: String(Math.max(1, Number(breadth) || 15)),
-      height: String(Math.max(1, Number(height) || 10))
+      length: String(Math.max(1, Number(length) || 10)),
+      breadth: String(Math.max(1, Number(breadth) || 10)),
+      height: String(Math.max(1, Number(height) || 5))
     });
+    if (Number.isFinite(Number(declaredValue)) && Number(declaredValue) > 0) {
+      params.set('declared_value', String(Math.round(Number(declaredValue))));
+    }
 
     if (isValidCoordinatePair(config.pickupLat, config.pickupLng)) {
       params.set('lat_from', String(config.pickupLat));
@@ -725,7 +868,7 @@ async function getHyperlocalServiceability({
     const lowerErr = String(error.message || '').toLowerCase();
     let reason = 'No hyperlocal riders online right now (e.g. late night / area unavailable)';
     if (lowerErr.includes('timeout') || lowerErr.includes('abort')) {
-      reason = 'Quick Delivery rate check timed out — please try again shortly';
+      reason = 'Hyperlocal riders did not respond in time';
     } else if (lowerErr.includes('radius') || lowerErr.includes('distance') || lowerErr.includes('outside')) {
       reason = 'Outside hyperlocal delivery radius';
     }
@@ -883,43 +1026,217 @@ async function generateShiprocketPickup(shipmentId) {
   });
 }
 
-/**
- * Compute aggregate package specs (weight & dimensions) from order items.
- * Safely defaults missing fields: weight=0.5kg, length=15cm, breadth=15cm, height=10cm.
- */
-function calculatePackageSpecsFromItems(items = []) {
-  let totalWeight = 0;
-  let maxLength = 0;
-  let maxBreadth = 0;
-  let totalHeight = 0;
+const DEFAULT_FALLBACK_ITEM_WEIGHT_KG = 0.25;
+const PRODUCT_SCHEMA_DEFAULT_WEIGHT_KG = 0.5;
+const WEIGHT_UNIT_FACTORS_TO_KG = {
+  kg: 1,
+  kgs: 1,
+  kilogram: 1,
+  kilograms: 1,
+  g: 0.001,
+  gm: 0.001,
+  gms: 0.001,
+  gram: 0.001,
+  grams: 0.001,
+  ml: 0.001,
+  milliliter: 0.001,
+  milliliters: 0.001,
+  millilitre: 0.001,
+  millilitres: 0.001,
+  l: 1,
+  ltr: 1,
+  ltrs: 1,
+  liter: 1,
+  liters: 1,
+  litre: 1,
+  litres: 1
+};
 
-  for (const item of items) {
-    const product = item.product && typeof item.product === 'object' ? item.product : {};
-    const qty = Math.max(1, Number(item.quantity) || 1);
+function convertUnitValueToKg(rawValue, rawUnit) {
+  const num = Number(rawValue);
+  const unitKey = String(rawUnit || '').trim().toLowerCase();
+  const factor = WEIGHT_UNIT_FACTORS_TO_KG[unitKey];
+  if (!Number.isFinite(num) || num <= 0 || !factor) return null;
+  const kg = num * factor;
+  if (!Number.isFinite(kg) || kg <= 0 || kg > 500) return null;
+  return Number(kg.toFixed(4));
+}
 
-    const w = Number(product.weight) > 0 ? Number(product.weight) : 0.5;
-    const l = Number(product.length || product.dimensions?.length) > 0
-      ? Number(product.length || product.dimensions?.length)
-      : 15;
-    const b = Number(product.breadth || product.dimensions?.breadth || product.dimensions?.width) > 0
-      ? Number(product.breadth || product.dimensions?.breadth || product.dimensions?.width)
-      : 15;
-    const h = Number(product.height || product.dimensions?.height) > 0
-      ? Number(product.height || product.dimensions?.height)
-      : 10;
+function parseWeightKgFromString(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
 
-    totalWeight += w * qty;
-    maxLength = Math.max(maxLength, l);
-    maxBreadth = Math.max(maxBreadth, b);
-    totalHeight += h * qty;
+  const unitAlternation =
+    '(kg|kgs|kilograms?|gm|gms|grams?|g|ml|milliliters?|millilitres?|ltr|ltrs|liters?|litres?|l)';
+
+  // 1. Multipack formats like "4 x 70 g", "3×130g", "130g x 3", "Pack of 3 (130 g)"
+  const multiPrefixRe = new RegExp(`\\b(\\d{1,3})\\s*[x×*]\\s*(\\d+(?:\\.\\d+)?)\\s*${unitAlternation}\\b`, 'i');
+  const multiPrefixMatch = text.match(multiPrefixRe);
+  if (multiPrefixMatch) {
+    const count = Number(multiPrefixMatch[1]);
+    const perUnitKg = convertUnitValueToKg(multiPrefixMatch[2], multiPrefixMatch[3]);
+    if (count > 0 && count <= 100 && perUnitKg !== null) {
+      return Number((count * perUnitKg).toFixed(4));
+    }
   }
 
-  return {
-    weight: Math.max(0.1, Number(totalWeight.toFixed(3))),
-    length: Math.max(1, Number((maxLength || 15).toFixed(2))),
-    breadth: Math.max(1, Number((maxBreadth || 15).toFixed(2))),
-    height: Math.max(1, Number((totalHeight || 10).toFixed(2)))
-  };
+  const multiSuffixRe = new RegExp(`\\b(\\d+(?:\\.\\d+)?)\\s*${unitAlternation}\\s*[x×*]\\s*(\\d{1,3})\\b`, 'i');
+  const multiSuffixMatch = text.match(multiSuffixRe);
+  if (multiSuffixMatch) {
+    const perUnitKg = convertUnitValueToKg(multiSuffixMatch[1], multiSuffixMatch[2]);
+    const count = Number(multiSuffixMatch[3]);
+    if (count > 0 && count <= 100 && perUnitKg !== null) {
+      return Number((count * perUnitKg).toFixed(4));
+    }
+  }
+
+  const packOfRe = new RegExp(`\\bpack\\s+of\\s+(\\d{1,3})\\s*[-–—:,(]*\\s*(\\d+(?:\\.\\d+)?)\\s*${unitAlternation}\\b`, 'i');
+  const packOfMatch = text.match(packOfRe);
+  if (packOfMatch) {
+    const count = Number(packOfMatch[1]);
+    const perUnitKg = convertUnitValueToKg(packOfMatch[2], packOfMatch[3]);
+    if (count > 0 && count <= 100 && perUnitKg !== null) {
+      return Number((count * perUnitKg).toFixed(4));
+    }
+  }
+
+  // 2. Single weight/volume tokens like "(130 g)", "250g", "500 ml", "1 kg", "500gm"
+  const singleRe = new RegExp(`\\b(\\d+(?:\\.\\d+)?)\\s*${unitAlternation}\\b`, 'gi');
+  let match;
+  while ((match = singleRe.exec(text)) !== null) {
+    const fullMatch = match[0];
+    const numStr = match[1];
+    const unitStr = match[2];
+    // Guard against mobile generations ("5G", "4G", "3G", "2G")
+    if (/^[2-5]G$/.test(fullMatch)) {
+      continue;
+    }
+    const kg = convertUnitValueToKg(numStr, unitStr);
+    if (kg !== null) {
+      return kg;
+    }
+  }
+
+  return null;
+}
+
+function extractProductWeightKgFromMetadata(product) {
+  if (!product || typeof product !== 'object') return null;
+
+  const netQty = String(product.netQuantity || '').trim();
+  const unit = String(product.unit || '').trim();
+  const combinedNetQty =
+    netQty && unit && /^\d+(?:\.\d+)?$/.test(netQty) ? `${netQty} ${unit}` : netQty;
+
+  const primaryCandidates = [
+    combinedNetQty,
+    product.name,
+    product.size,
+    unit
+  ];
+
+  for (const candidate of primaryCandidates) {
+    const kg = parseWeightKgFromString(candidate);
+    if (kg !== null) return kg;
+  }
+
+  const weightKeyRegex = /(?:net\s*(?:weight|wt|qty|quantity|volume)|weight|quantity|pack\s*size)/i;
+  if (Array.isArray(product.specHighlights)) {
+    for (const h of product.specHighlights) {
+      if (h && weightKeyRegex.test(String(h.label || ''))) {
+        const kg = parseWeightKgFromString(h.value);
+        if (kg !== null) return kg;
+      }
+    }
+  }
+  if (Array.isArray(product.specGroups)) {
+    for (const g of product.specGroups) {
+      for (const item of g?.items || []) {
+        if (item && weightKeyRegex.test(String(item.key || ''))) {
+          const kg = parseWeightKgFromString(item.value);
+          if (kg !== null) return kg;
+        }
+      }
+    }
+  }
+  if (product.specifications && typeof product.specifications === 'object' && !Array.isArray(product.specifications)) {
+    for (const [k, v] of Object.entries(product.specifications)) {
+      if (weightKeyRegex.test(String(k))) {
+        const kg = parseWeightKgFromString(v);
+        if (kg !== null) return kg;
+      }
+    }
+  }
+
+  return null;
+}
+
+function resolveItemWeightKg(product) {
+  const dbWeight = parseFiniteNumber(product?.weight);
+  const parsedKg = extractProductWeightKgFromMetadata(product);
+
+  if (parsedKg !== null && parsedKg > 0) {
+    if (dbWeight === null || dbWeight <= 0) {
+      return parsedKg;
+    }
+    // Mongoose Product schema and Admin form default new products to 0.5 kg even for
+    // small items like 130g soap bars or heavier 1kg packs. Prefer parsed label weight.
+    if (Math.abs(dbWeight - PRODUCT_SCHEMA_DEFAULT_WEIGHT_KG) < 0.0001) {
+      return parsedKg;
+    }
+    // Guard against grams/ml entered directly into the kg field (e.g. weight: 130 for 130 g)
+    if (dbWeight >= 10 && Math.abs(dbWeight / 1000 - parsedKg) <= Math.max(0.05, parsedKg * 0.25)) {
+      return parsedKg;
+    }
+    // Guard against implausibly inflated or understated DB weight relative to product title/unit
+    if (dbWeight > Math.max(parsedKg * 2.5, parsedKg + 0.3) || dbWeight < parsedKg * 0.5) {
+      return parsedKg;
+    }
+    return dbWeight;
+  }
+
+  if (dbWeight !== null && dbWeight > 0) {
+    const unitLower = String(product?.unit || '').trim().toLowerCase();
+    if (/^(?:g|gm|gms|grams?|ml)$/.test(unitLower) && dbWeight >= 10) {
+      return Number((dbWeight / 1000).toFixed(4));
+    }
+    return dbWeight;
+  }
+
+  return DEFAULT_FALLBACK_ITEM_WEIGHT_KG;
+}
+
+function getCompactParcelDimensionsForWeight(weightKg) {
+  const w = Number(weightKg) || 0.5;
+  if (w <= 1) return { length: 15, breadth: 12, height: 10 };
+  if (w <= 2) return { length: 20, breadth: 15, height: 12 };
+  if (w <= 5) return { length: 25, breadth: 20, height: 15 };
+  if (w <= 10) return { length: 30, breadth: 25, height: 20 };
+  return { length: 35, breadth: 30, height: 25 };
+}
+
+function getExplicitCustomItemDimensions(product) {
+  if (!product || typeof product !== 'object') return null;
+  const l = parseFiniteNumber(product.length ?? product.dimensions?.length);
+  const b = parseFiniteNumber(product.breadth ?? product.width ?? product.dimensions?.breadth ?? product.dimensions?.width);
+  const h = parseFiniteNumber(product.height ?? product.dimensions?.height);
+  if (l === null || b === null || h === null || l <= 0 || b <= 0 || h <= 0) {
+    return null;
+  }
+  // Ignore Product schema's placeholder default 15x15x10 so small items do not inflate volumetric weight
+  if (Math.abs(l - 15) < 0.01 && Math.abs(b - 15) < 0.01 && Math.abs(h - 10) < 0.01) {
+    return null;
+  }
+  return { length: l, breadth: b, height: h };
+}
+
+/**
+ * Compute aggregate package specs (weight & realistic compact dimensions) from order items.
+ * Ensures Shiprocket's 0.5kg minimum billable slab while preventing default 0.5kg/unit and
+ * stacked-height volumetric inflation.
+ */
+function calculatePackageSpecsFromItems(items = []) {
+  return calculateParcelSpecs(items);
 }
 
 /**
@@ -935,7 +1252,21 @@ async function fulfillOrderWithShiprocket(order) {
   }
 
   const config = getShiprocketConfig();
-  const packageSpecs = calculatePackageSpecsFromItems(order.orderItems);
+  const hasSavedParcel =
+    order.parcelSpecs &&
+    Number(order.parcelSpecs.billableWeightKg) > 0 &&
+    Number(order.parcelSpecs.length) > 0 &&
+    Number(order.parcelSpecs.breadth) > 0 &&
+    Number(order.parcelSpecs.height) > 0;
+  const packageSpecs = hasSavedParcel
+    ? {
+        weight: Number(order.parcelSpecs.billableWeightKg),
+        length: Number(order.parcelSpecs.length),
+        breadth: Number(order.parcelSpecs.breadth),
+        height: Number(order.parcelSpecs.height)
+      }
+    : calculatePackageSpecsFromItems(order.orderItems);
+  const preferredCourierId = order.selectedCourierId || order.courierId;
 
   try {
     // 1. Create Shiprocket Adhoc Order
@@ -972,7 +1303,7 @@ async function fulfillOrderWithShiprocket(order) {
 
     // 2. Assign AWB
     if (!order.awbCode) {
-      const awbRes = await assignShiprocketAwb(order.shipmentId, order.courierId);
+      const awbRes = await assignShiprocketAwb(order.shipmentId, preferredCourierId);
       const awbData = awbRes?.response?.data || awbRes?.data || awbRes;
 
       if (awbRes?.awb_assign_status === 0 || !awbData?.awb_code) {
@@ -1036,6 +1367,7 @@ async function fulfillOrderWithShiprocket(order) {
       }
       order.shippingStatus = 'Pickup Scheduled';
       order.shippingSyncStatus = 'SYNCED';
+      order.shiprocketBooked = true;
       order.shippingSyncError = '';
 
       if (order.orderStatus === 'Processing') {
@@ -1057,6 +1389,7 @@ async function fulfillOrderWithShiprocket(order) {
       await order.save();
     } else {
       order.shippingSyncStatus = 'SYNCED';
+      order.shiprocketBooked = Boolean(order.shiprocketOrderId || order.awbCode);
       order.shippingSyncError = '';
       await order.save();
     }
@@ -1140,6 +1473,7 @@ module.exports = {
   isValidCoordinatePair,
   calculateDistanceKm,
   checkLocalQuickEligibility,
+  getDualServiceability,
   getStandardServiceability,
   getHyperlocalServiceability,
   getShippingRates,
@@ -1150,9 +1484,14 @@ module.exports = {
     getCourierName,
     isHyperlocalCourier,
     isAirCourier,
+    extractCourierRateParts,
+    classifyAndSummarizeCouriers,
     computeCourierTotalCost,
     selectBestCourier,
     extractHyperlocalCouriersFromResponse,
-    formatCourierOption
+    formatCourierOption,
+    parseWeightKgFromString,
+    resolveItemWeightKg,
+    getCompactParcelDimensionsForWeight
   }
 };

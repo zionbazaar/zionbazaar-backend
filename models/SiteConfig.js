@@ -3,6 +3,7 @@ const {
   getDefaultSocialLinks,
   getDefaultTrustBadges
 } = require('../utils/cmsDefaults');
+const { getDefaultShippingEngineConfig } = require('../utils/shippingConfig');
 
 const RISK_TAGS = ['restricted', 'ads_sensitive', 'standard'];
 
@@ -177,6 +178,10 @@ const siteConfigSchema = new mongoose.Schema(
       codFee: { type: Number, default: 0, min: 0 },
       freeShippingThreshold: { type: Number, default: 0, min: 0 },
       checkoutNotice: { type: String, default: '', trim: true }
+    },
+    shippingEngine: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => getDefaultShippingEngineConfig()
     },
     trustBadges: {
       type: [trustBadgeSchema],

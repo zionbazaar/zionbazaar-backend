@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Order = require('../models/Order');
+const Settings = require('../models/Settings');
 const {
   getShiprocketConfig,
   fulfillOrderWithShiprocket,
@@ -10,8 +11,23 @@ const {
   resolveVerifiedItems,
   computeShippingQuote
 } = require('../utils/shippingQuote');
-const { getCachedComplianceState } = require('../utils/productCompliance');
+const { calculateQuote, invalidateQuoteCache } = require('../utils/shippingEngine');
+const {
+  INDIAN_STATES_AND_CITIES,
+  getEffectiveShippingConfig,
+  validateAndNormalizeShippingConfig,
+  buildPublicShippingRules
+} = require('../utils/shippingConfig');
+const { ensureSiteConfigSeeded } = require('../utils/cmsSeeder');
+const {
+  getCachedComplianceState,
+  invalidateVisibilityCache
+} = require('../utils/productCompliance');
 const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
+const { logAdminAction } = require('../utils/auditLogger');
+const responseCache = require('../utils/responseCache');
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
 
 /**
  * Constant-time string comparison for webhook secret verification.
@@ -24,17 +40,23 @@ function timingSafeMatch(received, expected) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// @desc    Get live Shiprocket shipping rates (Standard + Local Fast/Quick)
-// @route   POST /api/shipping/rates (and /api/shipping/calculate)
+// @desc    Get live dynamic shipping rates (Local / Quick / Surface / Air + Zone Rules)
+// @route   POST /api/shipping/quote (and /api/shipping/rates, /api/shipping/calculate)
 // @access  Public / Optional Auth
 exports.getShippingRates = async (req, res, next) => {
   try {
-    const deliveryPincode = req.body.deliveryPincode || req.body.pincode;
-    const deliveryLat = req.body.deliveryLat ?? req.body.lat ?? req.body.lat_to;
+    const body = req.body || {};
+    const deliveryPincode = body.deliveryPincode || body.pincode;
+    const deliveryLat = body.deliveryLat ?? body.lat ?? body.lat_to;
     const deliveryLng =
-      req.body.deliveryLng ?? req.body.lng ?? req.body.lon ?? req.body.long_to ?? req.body.lon_to;
-    const { paymentMethod = 'PREPAID' } = req.body;
-    const rawItems = req.body.items || req.body.orderItems;
+      body.deliveryLng ?? body.lng ?? body.lon ?? body.long_to ?? body.lon_to;
+    const {
+      paymentMethod = 'PREPAID',
+      city = '',
+      state = '',
+      country = 'India'
+    } = body;
+    const rawItems = body.items || body.orderItems;
 
     if (!deliveryPincode) {
       return res.status(400).json({
@@ -51,6 +73,9 @@ exports.getShippingRates = async (req, res, next) => {
 
     const quote = await computeShippingQuote({
       deliveryPincode,
+      city,
+      state,
+      country,
       deliveryLat,
       deliveryLng,
       paymentMethod,
@@ -58,32 +83,196 @@ exports.getShippingRates = async (req, res, next) => {
       packageSpecs
     });
 
-    const std = quote.options.standard;
-    const primaryOption = quote.options[quote.recommendedMode] || std;
     const complianceState = await getCachedComplianceState();
     const rules = withSiteConfigDefaults(complianceState.siteConfig).checkoutRules || {};
-    const isCodMethod = String(paymentMethod || '').trim().toUpperCase() === 'COD';
-    const codFee =
-      isCodMethod && Number(rules.codFee || 0) > 0
-        ? Number(Number(rules.codFee).toFixed(2))
-        : 0;
+    const publicRules = quote.publicRules || buildPublicShippingRules(complianceState.siteConfig, rules);
+    const primaryOption = quote.selectedOption || (Array.isArray(quote.options) ? quote.options[0] : null);
 
     res.status(200).json({
       success: true,
       ...quote,
-      codFee,
+      codFee: 0,
       checkoutRules: {
-        codEnabled: rules.codEnabled !== false,
-        onlineEnabled: rules.onlineEnabled !== false,
-        minOrderAmount: Number(rules.minOrderAmount || 0),
-        maxCodAmount: Number(rules.maxCodAmount || 0),
-        codFee: Number(rules.codFee || 0),
-        freeShippingThreshold: Number(rules.freeShippingThreshold || 0)
+        codEnabled: publicRules.codEnabled,
+        onlineEnabled: publicRules.onlineEnabled,
+        minOrderAmount: publicRules.minOrderValue,
+        maxCodAmount: publicRules.codMaxOrderAmount,
+        codFee: 0,
+        freeShippingThreshold: publicRules.allIndiaFreeDelivery?.enabled
+          ? Number(publicRules.allIndiaFreeDelivery.threshold || 0)
+          : 0,
+        checkoutNotice: rules.checkoutNotice || ''
       },
       // Backward-compatible top-level fields
-      shippingPrice: primaryOption.shippingCharge,
-      courier: primaryOption.courierName,
-      etd: primaryOption.estimatedDelivery
+      shippingPrice: primaryOption ? primaryOption.rate : 0,
+      courier: primaryOption ? primaryOption.courierName : '',
+      etd: primaryOption ? primaryOption.eta : ''
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Get safe public shipping & checkout rules for Cart/Checkout UI
+// @route   GET /api/shipping/public-rules
+// @access  Public
+exports.getPublicShippingRules = async (req, res, next) => {
+  try {
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+    const cacheKey = `${responseCache.CACHE_PREFIXES.SHIPPING}public-rules`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
+    const complianceState = await getCachedComplianceState();
+    const siteConfig = withSiteConfigDefaults(complianceState.siteConfig);
+    const rules = buildPublicShippingRules(siteConfig, siteConfig.checkoutRules || {});
+
+    const responseBody = {
+      success: true,
+      rules
+    };
+    responseCache.set(cacheKey, responseBody, responseCache.CACHE_TTLS_MS.SHIPPING);
+
+    res.status(200).json(responseBody);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Get full dynamic Shipping Engine configuration + Indian states/cities list (Admin)
+// @route   GET /api/admin/shipping-config
+// @access  Private/Admin
+exports.getAdminShippingConfig = async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const siteConfigDoc = await ensureSiteConfigSeeded();
+    const config = getEffectiveShippingConfig(siteConfigDoc);
+
+    res.status(200).json({
+      success: true,
+      config,
+      indianStatesAndCities: INDIAN_STATES_AND_CITIES
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Update dynamic Shipping Engine configuration (Admin)
+// @route   PUT /api/admin/shipping-config
+// @access  Private/Admin
+exports.updateAdminShippingConfig = async (req, res, next) => {
+  try {
+    const siteConfig = await ensureSiteConfigSeeded();
+    const current = getEffectiveShippingConfig(siteConfig);
+    const nextEngineConfig = validateAndNormalizeShippingConfig(req.body || {}, current);
+
+    siteConfig.shippingEngine = nextEngineConfig;
+
+    // Keep SiteConfig.checkoutRules & Settings synchronized cleanly
+    const currentCheckout = withSiteConfigDefaults(siteConfig).checkoutRules;
+    currentCheckout.minOrderAmount = nextEngineConfig.minOrderValueEnabled
+      ? Number(nextEngineConfig.minOrderValue || 0)
+      : 0;
+    currentCheckout.codEnabled = nextEngineConfig.codRules.enabled !== false;
+    currentCheckout.maxCodAmount = Number(nextEngineConfig.codMaxOrderAmount || 0);
+    currentCheckout.freeShippingThreshold = nextEngineConfig.allIndiaFreeDelivery.enabled
+      ? Number(nextEngineConfig.allIndiaFreeDelivery.threshold || 0)
+      : 0;
+    siteConfig.checkoutRules = currentCheckout;
+
+    siteConfig.configVersion = Number(siteConfig.configVersion || 1) + 1;
+    siteConfig.markModified('shippingEngine');
+    siteConfig.markModified('checkoutRules');
+    await siteConfig.save();
+    invalidateVisibilityCache();
+    invalidateQuoteCache();
+    responseCache.invalidateShippingCaches({ includeStorefront: true });
+
+    // Sync Settings collection cleanly for fallback endpoints
+    let settings = await Settings.findOne();
+    if (!settings) {
+      await Settings.create({
+        freeShippingThreshold: currentCheckout.freeShippingThreshold,
+        flatShippingRate: nextEngineConfig.fallbackStandardFee
+      });
+    } else {
+      settings.freeShippingThreshold = currentCheckout.freeShippingThreshold;
+      settings.flatShippingRate = nextEngineConfig.fallbackStandardFee;
+      await settings.save();
+    }
+
+    await logAdminAction(req, {
+      action: 'update',
+      module: 'shipping_engine',
+      targetKey: 'shippingEngine',
+      summary: `Updated Shipping Engine (MOV=${nextEngineConfig.minOrderValueEnabled ? nextEngineConfig.minOrderValue : 'OFF'}, localMode=${nextEngineConfig.localZone.mode}, freeAllIndia=${nextEngineConfig.allIndiaFreeDelivery.enabled ? nextEngineConfig.allIndiaFreeDelivery.threshold : 'OFF'}, zones=${nextEngineConfig.zoneRules.length})`
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Shipping configuration saved & applied live',
+      config: nextEngineConfig,
+      siteConfig: withSiteConfigDefaults(siteConfig)
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Simulate customer checkout shipping calculation (Admin Test Bench)
+// @route   POST /api/admin/shipping-config/simulate
+// @access  Private/Admin
+exports.simulateAdminShippingConfig = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const pincode = String(body.pincode || body.deliveryPincode || '').trim();
+    if (!/^\d{6}$/.test(pincode)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid 6-digit pincode for simulation'
+      });
+    }
+
+    const weightKg = Number(body.weightKg ?? 0.5);
+    if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 500) {
+      return res.status(400).json({
+        success: false,
+        message: 'Weight (kg) must be between 0.01 and 500'
+      });
+    }
+
+    const subtotal = Number(body.subtotal ?? 499);
+    if (!Number.isFinite(subtotal) || subtotal < 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Subtotal must be a non-negative number'
+      });
+    }
+
+    const siteConfig = await ensureSiteConfigSeeded();
+    const configOverride = body.configOverride
+      ? validateAndNormalizeShippingConfig(body.configOverride, getEffectiveShippingConfig(siteConfig))
+      : getEffectiveShippingConfig(siteConfig);
+
+    const quote = await calculateQuote({
+      deliveryPincode: pincode,
+      city: body.city || '',
+      state: body.state || '',
+      country: body.country || 'India',
+      deliveryLat: body.lat ?? body.deliveryLat,
+      deliveryLng: body.lng ?? body.deliveryLng,
+      weightKg,
+      subtotal,
+      paymentMethod: body.paymentMethod || 'PREPAID',
+      configOverride
+    });
+
+    res.status(200).json({
+      success: true,
+      simulation: quote
     });
   } catch (error) {
     next(error);
@@ -276,6 +465,9 @@ exports.shiprocketWebhook = async (req, res, next) => {
     }
 
     await order.save();
+    if (mapped.orderStatus === 'Cancelled' || mapped.orderStatus === 'RTO') {
+      responseCache.invalidateProductCaches();
+    }
 
     return res.status(200).json({
       success: true,

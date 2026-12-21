@@ -30,6 +30,7 @@ const {
 } = require('../utils/productCompliance');
 const { logAdminAction } = require('../utils/auditLogger');
 const { recalculateProductRatings } = require('./productController');
+const responseCache = require('../utils/responseCache');
 
 const VALID_RISK_TAGS = new Set(['restricted', 'ads_sensitive', 'standard']);
 
@@ -348,6 +349,30 @@ exports.updateCheckoutRules = async (req, res, next) => {
     }
 
     siteConfig.checkoutRules = current;
+
+    // Keep shippingEngine aligned with Checkout & Store Rules edits
+    const engine = siteConfig.shippingEngine && typeof siteConfig.shippingEngine === 'object'
+      ? { ...siteConfig.shippingEngine }
+      : {};
+    if (body.minOrderAmount !== undefined) {
+      engine.minOrderValue = current.minOrderAmount;
+      engine.minOrderValueEnabled = current.minOrderAmount > 0;
+    }
+    if (body.codEnabled !== undefined) {
+      engine.codRules = { ...(engine.codRules || {}), enabled: current.codEnabled };
+    }
+    if (body.maxCodAmount !== undefined) {
+      engine.codMaxOrderAmount = current.maxCodAmount;
+    }
+    if (body.freeShippingThreshold !== undefined) {
+      engine.allIndiaFreeDelivery = {
+        ...(engine.allIndiaFreeDelivery || {}),
+        threshold: current.freeShippingThreshold,
+        enabled: current.freeShippingThreshold > 0
+      };
+    }
+    siteConfig.shippingEngine = engine;
+    siteConfig.markModified('shippingEngine');
 
     // Sync freeShippingThreshold back to Settings so /api/settings/shipping & shippingQuote stay consistent
     if (body.freeShippingThreshold !== undefined) {
@@ -672,9 +697,9 @@ async function bumpGlobalConfigVersion() {
 
 exports.getAdminFaqs = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     await ensureFaqsSeeded();
-    const faqs = await FaqItem.find({}).sort({ order: 1, createdAt: 1 });
+    const faqs = await FaqItem.find({}).sort({ order: 1, createdAt: 1 }).lean();
     res.status(200).json({ success: true, count: faqs.length, faqs });
   } catch (error) {
     next(error);
@@ -833,7 +858,7 @@ exports.reorderFaqs = async (req, res, next) => {
     );
 
     await bumpGlobalConfigVersion();
-    const faqs = await FaqItem.find({}).sort({ order: 1, createdAt: 1 });
+    const faqs = await FaqItem.find({}).sort({ order: 1, createdAt: 1 }).lean();
     await logAdminAction(req, {
       action: 'reorder',
       module: 'faqs',
@@ -888,7 +913,7 @@ async function findProductWithReview(reviewId, productId = null) {
 // @route   GET /api/admin/cms/reviews
 exports.getAdminReviews = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const statusParam = String(req.query.status || req.query.visibility || req.query.filter || 'all')
       .trim()
       .toLowerCase();
@@ -989,6 +1014,7 @@ exports.toggleReviewVisibility = async (req, res, next) => {
 
     recalculateProductRatings(product);
     await product.save();
+    responseCache.invalidateProductCaches();
 
     await logAdminAction(req, {
       action: 'moderate_visibility',
@@ -1028,6 +1054,7 @@ exports.deleteAdminReview = async (req, res, next) => {
     product.reviews.pull({ _id: reviewId });
     recalculateProductRatings(product);
     await product.save();
+    responseCache.invalidateProductCaches();
 
     await logAdminAction(req, {
       action: 'delete',
@@ -1053,7 +1080,7 @@ exports.deleteAdminReview = async (req, res, next) => {
 // @route   GET /api/admin/cms/customers
 exports.getAdminCustomers = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const search = String(req.query.search || '').trim();
     const status = String(req.query.status || 'all').trim().toLowerCase();
     const roleFilter = String(req.query.role || 'all').trim().toLowerCase();
@@ -1215,7 +1242,7 @@ exports.toggleCustomerBlock = async (req, res, next) => {
 // @route   GET /api/admin/cms/media
 exports.getAdminMedia = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const query = {};
     if (req.query.folder) {
       query.folder = String(req.query.folder).trim();
@@ -1333,7 +1360,7 @@ exports.deleteMediaAsset = async (req, res, next) => {
 // @route   GET /api/admin/cms/audit-logs
 exports.getAdminAuditLogs = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const query = {};
     if (req.query.module) {
       query.module = String(req.query.module).trim();
@@ -1358,7 +1385,7 @@ exports.getAdminAuditLogs = async (req, res, next) => {
 // @route   GET /api/admin/cms/export-config
 exports.exportCmsConfig = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const [siteConfigDoc] = await Promise.all([
       ensureSiteConfigSeeded(),
       ensureBannersSeeded(),
@@ -1386,6 +1413,7 @@ exports.exportCmsConfig = async (req, res, next) => {
       flashSale: normalizedSiteConfig.flashSale || {},
       maintenanceMode: normalizedSiteConfig.maintenanceMode || {},
       checkoutRules: normalizedSiteConfig.checkoutRules || {},
+      shippingEngine: normalizedSiteConfig.shippingEngine || {},
       trustBadges: normalizedSiteConfig.trustBadges || [],
       featuredConfig: normalizedSiteConfig.featuredConfig || {},
       seoMeta: normalizedSiteConfig.seoMeta || {},

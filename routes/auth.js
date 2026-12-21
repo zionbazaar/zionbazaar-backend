@@ -74,15 +74,20 @@ function handleAvatarUploadMiddleware(req, res, next) {
   });
 }
 
+const noStorePrivate = (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+};
+
 // Read-only config & current-user/profile/address endpoints must never hit strict login rate limiters
 router.get('/config', getAuthConfig);
-router.get('/me', protect, getMe);
-router.put('/profile', protect, updateProfile);
-router.post('/avatar', protect, handleAvatarUploadMiddleware, uploadAvatar);
-router.delete('/avatar', protect, deleteAvatar);
-router.post('/addresses', protect, addAddress);
-router.put('/addresses/:addressId', protect, updateAddress);
-router.delete('/addresses/:addressId', protect, deleteAddress);
+router.get('/me', noStorePrivate, protect, getMe);
+router.put('/profile', noStorePrivate, protect, updateProfile);
+router.post('/avatar', noStorePrivate, protect, handleAvatarUploadMiddleware, uploadAvatar);
+router.delete('/avatar', noStorePrivate, protect, deleteAvatar);
+router.post('/addresses', noStorePrivate, protect, addAddress);
+router.put('/addresses/:addressId', noStorePrivate, protect, updateAddress);
+router.delete('/addresses/:addressId', noStorePrivate, protect, deleteAddress);
 
 router.post('/register', registerLimiter, register);
 router.post('/login', loginLimiter, login);
@@ -90,6 +95,6 @@ router.post('/forgot-password', forgotPasswordLimiter, forgotPassword);
 router.post('/verify-reset-otp', verifyResetOtp);
 router.post('/reset-password', resetPasswordLimiter, resetPassword);
 router.post('/google', googleAuth);
-router.put('/phone', protect, updatePhone);
+router.put('/phone', noStorePrivate, protect, updatePhone);
 
 module.exports = router;

@@ -14,6 +14,12 @@ const {
   dispatchOrderToShiprocket
 } = require('../utils/orderFulfillment');
 const { enforceCheckoutPolicy } = require('../utils/checkoutPolicy');
+const {
+  withUserOrderLock,
+  findRecentDuplicateOrder,
+  validateShippingAddress,
+  buildAuthoritativeOrderShippingFields
+} = require('../utils/orderConcurrency');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
 
@@ -28,137 +34,205 @@ exports.checkout = async (req, res, next) => {
       orderItems,
       shippingAddress,
       deliveryMode = 'standard',
+      selectedDeliveryOptionId = '',
       deliveryPincode,
       deliveryLat,
       deliveryLng,
-      orderNotes
+      orderNotes,
+      idempotencyKey
     } = req.body;
 
-    if (
-      !shippingAddress ||
-      !shippingAddress.street ||
-      !shippingAddress.city ||
-      !shippingAddress.state ||
-      !(deliveryPincode || shippingAddress.zipCode) ||
-      !shippingAddress.phone
-    ) {
+    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode);
+    if (addressErr) {
       return res.status(400).json({
         success: false,
-        message: 'Complete shipping address is required before creating payment order'
+        message: addressErr
       });
     }
 
     const pincode = String(deliveryPincode || shippingAddress.zipCode).trim();
-    if (!/^\d{6}$/.test(pincode)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please provide a valid 6-digit pincode'
+    const normalizedPhone = String(shippingAddress.phone || '').trim();
+    const normalizedIdempotencyKey =
+      typeof idempotencyKey === 'string' && idempotencyKey.trim()
+        ? idempotencyKey.trim()
+        : null;
+
+    const findExistingByIdempotencyKey = async () => {
+      if (!normalizedIdempotencyKey) return null;
+      const existingByKey = await Order.findOne({
+        user: req.user.id,
+        idempotencyKey: normalizedIdempotencyKey
       });
-    }
+      return existingByKey ? { type: 'existing', order: existingByKey } : null;
+    };
 
-    // Recompute items price & package specs strictly from database
-    const { verifiedItems, itemsPrice, packageSpecs } = await resolveVerifiedItems(
-      orderItems,
-      req.user.id,
-      { checkStock: true }
-    );
-
-    await enforceCheckoutPolicy({
-      user: req.user,
-      paymentMethod: 'RAZORPAY',
-      itemsPrice
-    });
-
-    // Re-verify live shipping charge on backend so totals cannot be tampered with
-    const quote = await computeShippingQuote({
-      deliveryPincode: pincode,
-      deliveryLat,
-      deliveryLng,
-      paymentMethod: 'PREPAID',
-      itemsPrice,
-      packageSpecs
-    });
-    const selectedOption = pickVerifiedDeliveryOption(quote, deliveryMode);
-
-    const shippingCharge = Number(selectedOption.shippingCharge || 0);
-    const totalPrice = Number((itemsPrice + shippingCharge).toFixed(2));
-    const amountInPaise = Math.round(totalPrice * 100);
-
-    if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
-      return res.status(400).json({
-        success: false,
-        message: 'Order amount must be at least ₹1.00 for online payment'
-      });
-    }
-
-    const instance = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET
-    });
-
-    const rzpOrder = await instance.orders.create({
-      amount: amountInPaise,
-      currency: 'INR',
-      notes: {
-        userId: String(req.user.id),
-        deliveryMode: selectedOption.mode,
-        deliveryPincode: pincode
+    const outcome = await withUserOrderLock(req.user.id, async () => {
+      const idempotentMatch = await findExistingByIdempotencyKey();
+      if (idempotentMatch) {
+        return idempotentMatch;
       }
-    });
 
-    if (!rzpOrder) {
-      return res.status(500).json({
-        success: false,
-        message: 'Razorpay order creation failed'
+      // Recompute items price & package specs strictly from database
+      const { verifiedItems, itemsPrice, packageSpecs } = await resolveVerifiedItems(
+        orderItems,
+        req.user.id,
+        { checkStock: true }
+      );
+
+      await enforceCheckoutPolicy({
+        user: req.user,
+        paymentMethod: 'RAZORPAY',
+        itemsPrice
       });
-    }
 
-    const dbOrder = await Order.create({
-      user: req.user.id,
-      orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
-        product,
-        name,
-        quantity,
-        price,
-        image
-      })),
-      shippingAddress: {
-        street: shippingAddress.street,
+      const recentDuplicate = await findRecentDuplicateOrder({
+        userId: req.user.id,
+        phone: normalizedPhone,
+        deliveryPincode: pincode,
+        paymentMethod: 'RAZORPAY',
+        itemsPrice,
+        verifiedItems
+      });
+      if (recentDuplicate) {
+        return { type: 'duplicate', existingOrderId: recentDuplicate._id };
+      }
+
+      // Re-verify live shipping charge on backend so totals cannot be tampered with
+      const quote = await computeShippingQuote({
+        deliveryPincode: pincode,
         city: shippingAddress.city,
         state: shippingAddress.state,
-        zipCode: pincode,
         country: shippingAddress.country || 'India',
-        phone: shippingAddress.phone
-      },
-      paymentMethod: 'RAZORPAY',
-      paymentInfo: {
-        razorpay_order_id: rzpOrder.id
-      },
-      itemsPrice,
-      shippingPrice: shippingCharge,
-      shippingCharge,
-      codFee: 0,
-      taxPrice: 0,
-      totalPrice,
-      deliveryMode: selectedOption.mode,
-      courierId: selectedOption.courierId,
-      courierName: selectedOption.courierName || '',
-      estimatedDelivery: selectedOption.estimatedDelivery || '',
-      deliveryPincode: pincode,
-      deliveryLat:
-        deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
-          ? Number(deliveryLat)
-          : undefined,
-      deliveryLng:
-        deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
-          ? Number(deliveryLng)
-          : undefined,
-      shippingStatus: 'Awaiting Payment',
-      isPaid: false,
-      orderNotes
+        deliveryLat,
+        deliveryLng,
+        paymentMethod: 'PREPAID',
+        itemsPrice,
+        packageSpecs
+      });
+      const selectedOption = pickVerifiedDeliveryOption(quote, {
+        selectedDeliveryOptionId,
+        deliveryMode
+      });
+
+      const postQuoteMatch = await findExistingByIdempotencyKey();
+      if (postQuoteMatch) {
+        return postQuoteMatch;
+      }
+
+      const shippingFields = buildAuthoritativeOrderShippingFields({
+        selectedOption,
+        quote,
+        normalizedMethod: 'RAZORPAY',
+        requireAdminCodConfirmation: false
+      });
+      const totalPrice = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
+      const amountInPaise = Math.round(totalPrice * 100);
+
+      if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
+        const err = new Error('Order amount must be at least ₹1.00 for online payment');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const instance = new Razorpay({
+        key_id: process.env.RAZORPAY_KEY_ID,
+        key_secret: process.env.RAZORPAY_KEY_SECRET
+      });
+
+      const rzpOrder = await instance.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        notes: {
+          userId: String(req.user.id),
+          deliveryMode: selectedOption.mode,
+          deliveryType: selectedOption.id,
+          deliveryPincode: pincode
+        }
+      });
+
+      if (!rzpOrder) {
+        const err = new Error('Razorpay order creation failed');
+        err.statusCode = 500;
+        throw err;
+      }
+
+      const dbOrder = await Order.create({
+        user: req.user.id,
+        orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
+          product,
+          name,
+          quantity,
+          price,
+          image
+        })),
+        shippingAddress: {
+          street: String(shippingAddress.street).trim(),
+          city: String(shippingAddress.city).trim(),
+          state: String(shippingAddress.state).trim(),
+          zipCode: pincode,
+          country: String(shippingAddress.country || 'India').trim() || 'India',
+          phone: normalizedPhone
+        },
+        paymentMethod: 'RAZORPAY',
+        paymentInfo: {
+          razorpay_order_id: rzpOrder.id
+        },
+        itemsPrice,
+        taxPrice: 0,
+        totalPrice,
+        ...shippingFields,
+        deliveryPincode: pincode,
+        deliveryLat:
+          deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
+            ? Number(deliveryLat)
+            : undefined,
+        deliveryLng:
+          deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
+            ? Number(deliveryLng)
+            : undefined,
+        isPaid: false,
+        orderNotes,
+        idempotencyKey: normalizedIdempotencyKey || undefined
+      });
+
+      return { type: 'created', dbOrder, rzpOrder, selectedOption };
     });
 
-    await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, shippingAddress.phone);
+    if (outcome.type === 'existing') {
+      const existing = outcome.order;
+      return res.status(200).json({
+        success: true,
+        duplicatePrevented: true,
+        order: {
+          id: existing.paymentInfo?.razorpay_order_id || '',
+          amount: Math.round(Number(existing.totalPrice || 0) * 100),
+          currency: 'INR'
+        },
+        dbOrderId: existing._id,
+        key_id: process.env.RAZORPAY_KEY_ID,
+        pricing: {
+          itemsPrice: existing.itemsPrice,
+          shippingCharge: existing.shippingCharge,
+          totalPrice: existing.totalPrice,
+          deliveryMode: existing.deliveryMode,
+          deliveryType: existing.deliveryType,
+          courierName: existing.courierName,
+          estimatedDelivery: existing.estimatedDelivery
+        }
+      });
+    }
+
+    if (outcome.type === 'duplicate') {
+      return res.status(409).json({
+        success: false,
+        message: 'Your payment order is already being processed. Please check My Orders.',
+        existingOrderId: outcome.existingOrderId
+      });
+    }
+
+    const { dbOrder, rzpOrder, selectedOption } = outcome;
+
+    await backfillUserPhoneIfMissing(req.user?._id || req.user?.id, normalizedPhone);
     await saveFirstOrderAddressIfEmpty(
       req.user?._id || req.user?.id,
       dbOrder.shippingAddress,
@@ -171,12 +245,13 @@ exports.checkout = async (req, res, next) => {
       dbOrderId: dbOrder._id,
       key_id: process.env.RAZORPAY_KEY_ID,
       pricing: {
-        itemsPrice,
-        shippingCharge,
-        totalPrice,
+        itemsPrice: dbOrder.itemsPrice,
+        shippingCharge: dbOrder.shippingCharge,
+        totalPrice: dbOrder.totalPrice,
         deliveryMode: selectedOption.mode,
+        deliveryType: selectedOption.id,
         courierName: selectedOption.courierName,
-        estimatedDelivery: selectedOption.estimatedDelivery
+        estimatedDelivery: selectedOption.eta || selectedOption.estimatedDelivery
       }
     });
   } catch (error) {
@@ -246,6 +321,18 @@ exports.paymentVerification = async (req, res, next) => {
         orderId: existingOrder._id,
         paymentId: existingOrder.paymentInfo?.razorpay_payment_id || razorpay_payment_id,
         order: existingOrder
+      });
+    }
+
+    // Prevent reusing the same razorpay_payment_id on another order
+    const duplicatePaymentOrder = await Order.findOne({
+      _id: { $ne: existingOrder._id },
+      'paymentInfo.razorpay_payment_id': String(razorpay_payment_id)
+    }).select('_id');
+    if (duplicatePaymentOrder) {
+      return res.status(409).json({
+        success: false,
+        message: 'This Razorpay payment ID has already been applied to another order.'
       });
     }
 
@@ -458,22 +545,28 @@ exports.razorpayWebhook = async (req, res) => {
 
       if (order.isPaid) {
         if (razorpayPaymentId && !order.paymentInfo?.razorpay_payment_id) {
-          await Order.findOneAndUpdate(
-            {
-              _id: order._id,
-              isPaid: true,
-              $or: [
-                { 'paymentInfo.razorpay_payment_id': { $exists: false } },
-                { 'paymentInfo.razorpay_payment_id': null },
-                { 'paymentInfo.razorpay_payment_id': '' }
-              ]
-            },
-            {
-              $set: {
-                'paymentInfo.razorpay_payment_id': String(razorpayPaymentId)
+          const conflictingOrder = await Order.findOne({
+            _id: { $ne: order._id },
+            'paymentInfo.razorpay_payment_id': String(razorpayPaymentId)
+          }).select('_id');
+          if (!conflictingOrder) {
+            await Order.findOneAndUpdate(
+              {
+                _id: order._id,
+                isPaid: true,
+                $or: [
+                  { 'paymentInfo.razorpay_payment_id': { $exists: false } },
+                  { 'paymentInfo.razorpay_payment_id': null },
+                  { 'paymentInfo.razorpay_payment_id': '' }
+                ]
+              },
+              {
+                $set: {
+                  'paymentInfo.razorpay_payment_id': String(razorpayPaymentId)
+                }
               }
-            }
-          );
+            );
+          }
         }
         return res.status(200).json({
           success: true,
@@ -482,6 +575,21 @@ exports.razorpayWebhook = async (req, res) => {
           orderId: order._id,
           message: 'Order already marked paid'
         });
+      }
+
+      if (razorpayPaymentId) {
+        const duplicatePaymentOrder = await Order.findOne({
+          _id: { $ne: order._id },
+          'paymentInfo.razorpay_payment_id': String(razorpayPaymentId)
+        }).select('_id');
+        if (duplicatePaymentOrder) {
+          return res.status(200).json({
+            success: true,
+            received: true,
+            ignored: true,
+            message: 'Payment ID already linked to another order'
+          });
+        }
       }
 
       const expectedPaise = Math.round(Number(order.totalPrice || 0) * 100);

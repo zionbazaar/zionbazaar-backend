@@ -16,6 +16,7 @@ const PHASE15_CONFIG_KEYS = [
   'flashSale',
   'maintenanceMode',
   'checkoutRules',
+  'shippingEngine',
   'trustBadges',
   'featuredConfig',
   'seoMeta',

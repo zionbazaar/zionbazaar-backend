@@ -248,7 +248,7 @@ function reindexOrder(items = []) {
 // @access  Private/Admin
 exports.getCmsOverview = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const [siteConfigDoc] = await Promise.all([
       ensureSiteConfigSeeded(),
       ensureBannersSeeded(),
@@ -369,7 +369,7 @@ exports.getCmsOverview = async (req, res, next) => {
 // @access  Private/Admin
 exports.getAdminSiteConfig = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     const siteConfigDoc = await ensureSiteConfigSeeded();
     const siteConfig = withSiteConfigDefaults(siteConfigDoc);
     const products = await Product.find({})
@@ -1383,9 +1383,9 @@ function validateBannerPayload(body, { isUpdate = false, existingPlacement = 'he
 
 exports.getAdminBanners = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     await ensureBannersSeeded();
-    const banners = await Banner.find({}).sort({ placement: 1, order: 1, createdAt: 1 });
+    const banners = await Banner.find({}).sort({ placement: 1, order: 1, createdAt: 1 }).lean();
     res.status(200).json({ success: true, count: banners.length, banners });
   } catch (error) {
     next(error);
@@ -1575,7 +1575,7 @@ exports.reorderBanners = async (req, res, next) => {
     );
 
     await bumpGlobalConfigVersion();
-    const banners = await Banner.find({}).sort({ placement: 1, order: 1, createdAt: 1 });
+    const banners = await Banner.find({}).sort({ placement: 1, order: 1, createdAt: 1 }).lean();
     await logAdminAction(req, {
       action: 'reorder',
       module: 'banners',
@@ -1646,9 +1646,9 @@ async function resolveUniqueBlogSlug(rawSlug, title, excludeId = null) {
 
 exports.getAdminBlogs = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'private, no-store');
     await ensureBlogsSeeded();
-    const blogs = await BlogPost.find({}).sort({ order: 1, createdAt: -1 });
+    const blogs = await BlogPost.find({}).sort({ order: 1, createdAt: -1 }).lean();
     res.status(200).json({ success: true, count: blogs.length, blogs });
   } catch (error) {
     next(error);

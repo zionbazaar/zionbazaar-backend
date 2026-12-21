@@ -11,6 +11,26 @@ const {
   ensureFaqsSeeded
 } = require('../utils/cmsSeeder');
 const { buildVisibilityProductFilter } = require('../utils/productCompliance');
+const { buildPublicShippingRules } = require('../utils/shippingConfig');
+const responseCache = require('../utils/responseCache');
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
+
+function computeScheduledCappedTtl(baseTtlMs, dates = []) {
+  const nowMs = Date.now();
+  let ttlMs = baseTtlMs;
+  for (const rawDate of dates) {
+    if (!rawDate) continue;
+    const ts = new Date(rawDate).getTime();
+    if (Number.isFinite(ts) && ts > nowMs) {
+      const diff = ts - nowMs;
+      if (diff < ttlMs) {
+        ttlMs = Math.max(1000, diff);
+      }
+    }
+  }
+  return ttlMs;
+}
 
 function sortByOrder(items = []) {
   return [...items].sort((a, b) => Number(a?.order || 0) - Number(b?.order || 0));
@@ -181,13 +201,16 @@ function buildPublicStorefrontPayload(siteConfig, banners = [], now = new Date()
   };
 
   const rawCheckout = normalized.checkoutRules || {};
+  const shippingPublicRules = buildPublicShippingRules(normalized, rawCheckout);
   const checkoutRules = {
-    codEnabled: rawCheckout.codEnabled !== false,
-    onlineEnabled: rawCheckout.onlineEnabled !== false,
-    minOrderAmount: Number(rawCheckout.minOrderAmount || 0),
-    maxCodAmount: Number(rawCheckout.maxCodAmount || 0),
-    codFee: Number(rawCheckout.codFee || 0),
-    freeShippingThreshold: Number(rawCheckout.freeShippingThreshold || 0),
+    codEnabled: shippingPublicRules.codEnabled,
+    onlineEnabled: shippingPublicRules.onlineEnabled,
+    minOrderAmount: shippingPublicRules.minOrderValue,
+    maxCodAmount: shippingPublicRules.codMaxOrderAmount,
+    codFee: 0,
+    freeShippingThreshold: shippingPublicRules.allIndiaFreeDelivery?.enabled
+      ? Number(shippingPublicRules.allIndiaFreeDelivery.threshold || 0)
+      : Number(rawCheckout.freeShippingThreshold || 0),
     checkoutNotice: rawCheckout.checkoutNotice || ''
   };
 
@@ -298,6 +321,7 @@ function buildPublicStorefrontPayload(siteConfig, banners = [], now = new Date()
     storeIdentity,
     maintenanceMode,
     checkoutRules,
+    shippingPublicRules,
     trustBadges,
     seoMeta,
     appBanner,
@@ -322,7 +346,13 @@ exports.buildPublicStorefrontPayload = buildPublicStorefrontPayload;
 // @access  Public
 exports.getStorefrontConfig = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+    const cacheKey = `${responseCache.CACHE_PREFIXES.STOREFRONT}config`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
     const [siteConfig] = await Promise.all([
       ensureSiteConfigSeeded(),
       ensureBannersSeeded()
@@ -357,10 +387,19 @@ exports.getStorefrontConfig = async (req, res, next) => {
       }
     }
 
-    res.status(200).json({
+    const responseBody = {
       success: true,
       ...payload
-    });
+    };
+    const ttlMs = computeScheduledCappedTtl(responseCache.CACHE_TTLS_MS.STOREFRONT, [
+      siteConfig?.popupOffer?.startAt,
+      siteConfig?.popupOffer?.endAt,
+      siteConfig?.flashSale?.endAt,
+      ...banners.flatMap((b) => [b.startAt, b.endAt])
+    ]);
+    responseCache.set(cacheKey, responseBody, ttlMs);
+
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }
@@ -371,12 +410,19 @@ exports.getStorefrontConfig = async (req, res, next) => {
 // @access  Public
 exports.getPublicFaqs = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+    const categoryKey = String(req.query.category || '').trim();
+    const cacheKey = `${responseCache.CACHE_PREFIXES.STOREFRONT}faqs:${categoryKey.toLowerCase()}`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
     await ensureFaqsSeeded();
 
     const query = { isVisible: true };
-    if (req.query.category) {
-      query.category = String(req.query.category).trim();
+    if (categoryKey) {
+      query.category = categoryKey;
     }
 
     const faqs = await FaqItem.find(query)
@@ -384,11 +430,14 @@ exports.getPublicFaqs = async (req, res, next) => {
       .sort({ order: 1, createdAt: 1 })
       .lean();
 
-    res.status(200).json({
+    const responseBody = {
       success: true,
       count: faqs.length,
       faqs
-    });
+    };
+    responseCache.set(cacheKey, responseBody, responseCache.CACHE_TTLS_MS.STOREFRONT);
+
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }
@@ -399,25 +448,40 @@ exports.getPublicFaqs = async (req, res, next) => {
 // @access  Public
 exports.getPublicBanners = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+    const placement = String(req.query.placement || '').trim();
+    const categoryScope = String(req.query.categoryScope || '').trim();
+    const cacheKey = `${responseCache.CACHE_PREFIXES.STOREFRONT}banners:${placement}:${categoryScope}`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
     await ensureBannersSeeded();
 
     const query = { isVisible: true };
-    if (req.query.placement) {
-      query.placement = String(req.query.placement).trim();
+    if (placement) {
+      query.placement = placement;
     }
-    if (req.query.categoryScope) {
-      query.categoryScope = String(req.query.categoryScope).trim();
+    if (categoryScope) {
+      query.categoryScope = categoryScope;
     }
 
     const banners = await Banner.find(query).sort({ order: 1, createdAt: 1 }).lean();
     const activeBanners = filterActivePublicBanners(banners, new Date());
 
-    res.status(200).json({
+    const responseBody = {
       success: true,
       count: activeBanners.length,
       banners: activeBanners
-    });
+    };
+    const ttlMs = computeScheduledCappedTtl(
+      responseCache.CACHE_TTLS_MS.STOREFRONT,
+      banners.flatMap((b) => [b.startAt, b.endAt])
+    );
+    responseCache.set(cacheKey, responseBody, ttlMs);
+
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }
@@ -428,18 +492,25 @@ exports.getPublicBanners = async (req, res, next) => {
 // @access  Public
 exports.getPublicBlogs = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+    const featuredOnly = String(req.query.featured || '').toLowerCase() === 'true';
+    const categoryKey = String(req.query.category || '').trim();
+    const limitNum = req.query.limit ? Math.max(1, Math.min(100, Number(req.query.limit) || 20)) : 0;
+    const cacheKey = `${responseCache.CACHE_PREFIXES.STOREFRONT}blogs:list:${featuredOnly ? '1' : '0'}:${categoryKey.toLowerCase()}:${limitNum}`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
     await ensureBlogsSeeded();
 
     const query = { isVisible: true };
-    if (String(req.query.featured || '').toLowerCase() === 'true') {
+    if (featuredOnly) {
       query.isFeatured = true;
     }
-    if (req.query.category) {
-      query.category = String(req.query.category).trim();
+    if (categoryKey) {
+      query.category = categoryKey;
     }
-
-    const limitNum = req.query.limit ? Math.max(1, Math.min(100, Number(req.query.limit) || 20)) : 0;
 
     let cursor = BlogPost.find(query)
       .select('_id title slug category author readTime coverImage summary contentType staticHref order isFeatured tags createdAt updatedAt')
@@ -450,11 +521,14 @@ exports.getPublicBlogs = async (req, res, next) => {
     }
 
     const blogs = await cursor.lean();
-    res.status(200).json({
+    const responseBody = {
       success: true,
       count: blogs.length,
       blogs
-    });
+    };
+    responseCache.set(cacheKey, responseBody, responseCache.CACHE_TTLS_MS.STOREFRONT);
+
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }
@@ -465,13 +539,19 @@ exports.getPublicBlogs = async (req, res, next) => {
 // @access  Public
 exports.getPublicBlogBySlug = async (req, res, next) => {
   try {
-    res.set('Cache-Control', 'no-store');
-    await ensureBlogsSeeded();
-
+    res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
     const identifier = String(req.params.slug || '').trim();
     if (!identifier) {
       return res.status(404).json({ success: false, message: 'Blog post not found' });
     }
+
+    const cacheKey = `${responseCache.CACHE_PREFIXES.STOREFRONT}blogs:detail:${identifier.toLowerCase()}`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
+    await ensureBlogsSeeded();
 
     const lookupOr = [{ slug: identifier.toLowerCase() }];
     if (mongoose.Types.ObjectId.isValid(identifier)) {
@@ -489,10 +569,13 @@ exports.getPublicBlogBySlug = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Blog post not found' });
     }
 
-    res.status(200).json({
+    const responseBody = {
       success: true,
       blog
-    });
+    };
+    responseCache.set(cacheKey, responseBody, responseCache.CACHE_TTLS_MS.STOREFRONT);
+
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }

@@ -1,5 +1,6 @@
 const SiteConfig = require('../models/SiteConfig');
 const { ensureSiteConfigSeeded } = require('./cmsSeeder');
+const responseCache = require('./responseCache');
 
 const CACHE_TTL_MS = 15 * 1000;
 
@@ -13,6 +14,13 @@ function escapeRegex(value) {
 function invalidateVisibilityCache() {
   cachedCompliance = null;
   cacheGeneration += 1;
+  responseCache.invalidateAllStorefrontCaches();
+  try {
+    const engine = require('./shippingEngine');
+    if (engine && typeof engine.invalidateQuoteCache === 'function') {
+      engine.invalidateQuoteCache();
+    }
+  } catch (_) {}
 }
 
 function collectMatchCategoriesFromSubGroups(subGroups = [], hiddenCategoriesSet) {

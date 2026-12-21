@@ -1,3 +1,5 @@
+const { getDefaultShippingEngineConfig, getEffectiveShippingConfig } = require('./shippingConfig');
+
 function makeLink(key, label, href, order, options = {}) {
   return {
     key,
@@ -610,6 +612,7 @@ function getDefaultSiteConfigDoc() {
     flashSale: getDefaultFlashSale(),
     maintenanceMode: getDefaultMaintenanceMode(),
     checkoutRules: getDefaultCheckoutRules(),
+    shippingEngine: getDefaultShippingEngineConfig(),
     trustBadges: getDefaultTrustBadges(),
     featuredConfig: getDefaultFeaturedConfig(),
     seoMeta: getDefaultSeoMeta(),
@@ -650,6 +653,7 @@ function withSiteConfigDefaults(rawConfig = {}) {
       ...getDefaultCheckoutRules(),
       ...(src.checkoutRules && typeof src.checkoutRules === 'object' ? src.checkoutRules : {})
     },
+    shippingEngine: getEffectiveShippingConfig(src.shippingEngine || {}),
     trustBadges: Array.isArray(src.trustBadges)
       ? src.trustBadges
       : getDefaultTrustBadges(),

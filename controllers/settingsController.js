@@ -3,23 +3,37 @@ const SiteConfig = require('../models/SiteConfig');
 const { ensureSiteConfigSeeded } = require('../utils/cmsSeeder');
 const { invalidateVisibilityCache } = require('../utils/productCompliance');
 const { logAdminAction } = require('../utils/auditLogger');
+const responseCache = require('../utils/responseCache');
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
 
 // @desc    Get shipping settings
 // @route   GET /api/settings/shipping
 // @access  Public
 exports.getShippingSettings = async (req, res, next) => {
     try {
-        let settings = await Settings.findOne();
+        res.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+        const cacheKey = `${responseCache.CACHE_PREFIXES.SHIPPING}settings`;
+        const cached = responseCache.get(cacheKey);
+        if (cached) {
+            return res.status(200).json(cached);
+        }
+
+        let settings = await Settings.findOne().lean();
         
         // If no settings exist, create default ones
         if (!settings) {
-            settings = await Settings.create({});
+            const created = await Settings.create({});
+            settings = typeof created.toObject === 'function' ? created.toObject() : created;
         }
         
-        res.status(200).json({
+        const responseBody = {
             success: true,
             data: settings
-        });
+        };
+        responseCache.set(cacheKey, responseBody, responseCache.CACHE_TTLS_MS.SHIPPING);
+
+        res.status(200).json(responseBody);
     } catch (error) {
         next(error);
     }
@@ -70,6 +84,8 @@ exports.updateShippingSettings = async (req, res, next) => {
             targetKey: 'shipping',
             summary: `Updated shipping settings (freeShippingThreshold=${settings.freeShippingThreshold}, flatShippingRate=${settings.flatShippingRate})`
         });
+
+        responseCache.invalidateShippingCaches({ includeStorefront: true });
 
         res.status(200).json({
             success: true,

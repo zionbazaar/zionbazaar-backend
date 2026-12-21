@@ -103,14 +103,14 @@ const productSchema = new mongoose.Schema({
   }],
   tags: [String],
   specialBadges: [String],
-  weight: { type: Number, default: 0.5, min: 0 }, // in kg
-  length: { type: Number, default: 15, min: 0 }, // in cm
-  breadth: { type: Number, default: 15, min: 0 }, // in cm
-  height: { type: Number, default: 10, min: 0 }, // in cm
+  weight: { type: Number, default: 0.2, min: 0 }, // in kg
+  length: { type: Number, default: 10, min: 0 }, // in cm
+  breadth: { type: Number, default: 10, min: 0 }, // in cm
+  height: { type: Number, default: 5, min: 0 }, // in cm
   dimensions: {
-    length: { type: Number, default: 15 }, // in cm
-    width: { type: Number, default: 15 },
-    height: { type: Number, default: 10 }
+    length: { type: Number, default: 10 }, // in cm
+    width: { type: Number, default: 10 },
+    height: { type: Number, default: 5 }
   },
   isFeatured: { type: Boolean, default: false },
   isActive: { type: Boolean, default: true },
@@ -125,10 +125,10 @@ productSchema.pre('save', function (next) {
     return Number.isFinite(num) && num > 0 ? num : fallback;
   };
 
-  this.weight = safePositive(this.weight, 0.5);
-  this.length = safePositive(this.length ?? this.dimensions?.length, 15);
-  this.breadth = safePositive(this.breadth ?? this.dimensions?.width, 15);
-  this.height = safePositive(this.height ?? this.dimensions?.height, 10);
+  this.weight = safePositive(this.weight, 0.2);
+  this.length = safePositive(this.length ?? this.dimensions?.length, 10);
+  this.breadth = safePositive(this.breadth ?? this.dimensions?.width, 10);
+  this.height = safePositive(this.height ?? this.dimensions?.height, 5);
 
   this.dimensions = {
     length: this.length,
@@ -138,6 +138,10 @@ productSchema.pre('save', function (next) {
   next();
 });
 
+productSchema.index({ category: 1, createdAt: -1 });
+productSchema.index({ isActive: 1, isFeatured: 1 });
+productSchema.index({ isActive: 1, isHidden: 1, createdAt: -1 });
+productSchema.index({ name: 1 });
 productSchema.index({ name: 'text', description: 'text', tags: 'text' });
 
 module.exports = mongoose.model('Product', productSchema);

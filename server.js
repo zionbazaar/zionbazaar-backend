@@ -2,6 +2,7 @@ const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
+const compression = require("compression");
 const morgan = require("morgan");
 const path = require("path");
 require("dotenv").config();
@@ -49,6 +50,7 @@ app.set("trust proxy", 1);
 // ---------------------------
 app.use(helmet());
 app.use(cors());
+app.use(compression({ threshold: 1024 }));
 
 // ---------------------------
 // Rate Limiting Architecture
@@ -103,6 +105,15 @@ app.use("/public", express.static(path.join(__dirname, "public")));
 // ---------------------------
 // API Routes
 // ---------------------------
+app.get("/api/health", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.status(200).json({
+    ok: true,
+    uptime: Math.floor(process.uptime()),
+    ts: Date.now(),
+  });
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/cart", cartRoutes);

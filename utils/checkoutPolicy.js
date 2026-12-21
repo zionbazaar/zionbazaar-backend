@@ -1,5 +1,6 @@
 const { withSiteConfigDefaults } = require('./cmsDefaults');
 const { getCachedComplianceState } = require('./productCompliance');
+const { getEffectiveShippingConfig } = require('./shippingConfig');
 
 function createPolicyError(statusCode, message) {
   const err = new Error(message);
@@ -27,6 +28,7 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
   const normalizedConfig = withSiteConfigDefaults(siteConfig);
   const maintenanceMode = normalizedConfig.maintenanceMode || {};
   const checkoutRules = normalizedConfig.checkoutRules || {};
+  const shippingEngine = getEffectiveShippingConfig(normalizedConfig);
   const method = normalizeCheckoutMethod(paymentMethod);
 
   if (maintenanceMode.enabled === true) {
@@ -41,7 +43,13 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
     }
   }
 
-  if (method === 'COD' && checkoutRules.codEnabled === false) {
+  const allIndiaCodDisabled =
+    shippingEngine.codRules.enabled === false || checkoutRules.codEnabled === false;
+  const localCodPossible = Boolean(
+    shippingEngine.localZone?.enabled && shippingEngine.localZone?.selfDelivery?.appliesToCod !== false
+  );
+
+  if (method === 'COD' && allIndiaCodDisabled && !localCodPossible) {
     throw createPolicyError(
       400,
       'Cash on Delivery is currently disabled. Please choose online payment.'
@@ -59,7 +67,9 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
   const numericSubtotal = hasSubtotal ? Number(itemsPrice) : 0;
 
   if (hasSubtotal) {
-    const minOrderAmount = Number(checkoutRules.minOrderAmount || 0);
+    const minOrderAmount = shippingEngine.minOrderValueEnabled
+      ? Number(shippingEngine.minOrderValue || 0)
+      : 0;
     if (minOrderAmount > 0 && numericSubtotal < minOrderAmount) {
       throw createPolicyError(
         400,
@@ -67,7 +77,10 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
       );
     }
 
-    const maxCodAmount = Number(checkoutRules.maxCodAmount || 0);
+    const maxCodAmount =
+      Number(shippingEngine.codMaxOrderAmount || 0) > 0
+        ? Number(shippingEngine.codMaxOrderAmount)
+        : Number(checkoutRules.maxCodAmount || 0);
     if (method === 'COD' && maxCodAmount > 0 && numericSubtotal > maxCodAmount) {
       throw createPolicyError(
         400,
@@ -76,16 +89,14 @@ function evaluateCheckoutPolicy({ siteConfig, user, paymentMethod = 'COD', items
     }
   }
 
-  const configuredCodFee = Number(checkoutRules.codFee || 0);
-  const codFee =
-    method === 'COD' && Number.isFinite(configuredCodFee) && configuredCodFee > 0
-      ? Number(configuredCodFee.toFixed(2))
-      : 0;
-
+  // Authoritative COD fee is incorporated directly into ShippingEngine quote rates
+  // (either live Shiprocket cod=1 rate, shipping_plus_fixed_fee, or local selfDelivery.codExtraFee)
+  // so it is never double-counted.
   return {
     paymentMethod: method,
-    codFee,
+    codFee: 0,
     checkoutRules,
+    shippingEngine,
     maintenanceMode
   };
 }

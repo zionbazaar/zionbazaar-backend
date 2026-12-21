@@ -3,6 +3,7 @@ const Product = require('../models/Product');
 const Order = require('../models/Order');
 const sendEmail = require('./sendEmail');
 const { fulfillOrderWithShiprocket } = require('./shiprocket');
+const responseCache = require('./responseCache');
 
 /**
  * Decrement product stock, increment sold counts, and clear user's cart.
@@ -17,6 +18,7 @@ async function finalizeInventoryAndCart(orderItems, userId) {
       });
     })
   ]);
+  responseCache.invalidateProductCaches();
 }
 
 /**
@@ -114,13 +116,18 @@ async function dispatchOrderToShiprocket(orderId) {
 
     if (!populatedOrder) return null;
 
-    if (populatedOrder.deliveryMode === 'local') {
-      populatedOrder.courierName = populatedOrder.courierName || 'ZionBazaar Local Delivery';
+    if (
+      populatedOrder.deliveryType === 'local_self' ||
+      populatedOrder.shippingMode === 'local_self' ||
+      populatedOrder.deliveryMode === 'local'
+    ) {
+      populatedOrder.courierName = populatedOrder.courierName || populatedOrder.selectedCourierName || 'Local Self-Delivery';
       populatedOrder.trackingProvider = populatedOrder.courierName;
       populatedOrder.estimatedDelivery =
-        populatedOrder.estimatedDelivery || 'Same / Next Day Local Delivery';
+        populatedOrder.estimatedDelivery || 'Same-Day / 2-4 hrs';
       populatedOrder.shippingStatus = 'Local Delivery Scheduled';
       populatedOrder.shippingSyncStatus = 'SYNCED';
+      populatedOrder.shiprocketBooked = false;
       populatedOrder.shippingSyncError = '';
       const hasLocalEntry = (populatedOrder.trackingHistory || []).some(
         (entry) => entry.status === 'Local Delivery Scheduled'
@@ -128,12 +135,19 @@ async function dispatchOrderToShiprocket(orderId) {
       if (!hasLocalEntry) {
         populatedOrder.trackingHistory.push({
           status: 'Local Delivery Scheduled',
-          activity: 'Order assigned to ZionBazaar Local Store Delivery.',
+          activity: 'Order assigned to ZionBazaar Local Self-Delivery (Shiprocket bypassed).',
           location: 'Local Store Dispatch',
           timestamp: new Date()
         });
       }
       await populatedOrder.save();
+      return populatedOrder;
+    }
+
+    if (
+      populatedOrder.paymentMethod === 'COD' &&
+      populatedOrder.codConfirmationStatus === 'pending_confirmation'
+    ) {
       return populatedOrder;
     }
 

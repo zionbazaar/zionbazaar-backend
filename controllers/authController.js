@@ -656,8 +656,11 @@ function formatLastOrderAddress(recentOrder, user) {
 
 exports.getMe = async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'private, no-store');
     const userId = req.user?._id || req.user?.id;
-    const user = await User.findById(userId);
+    const user = await User.findById(userId)
+      .select('-password -resetOtpHash -resetOtpExpires -resetOtpAttempts -resetOtpLastSentAt -avatarPublicId')
+      .lean();
     if (!user) {
       return res.status(404).json({
         success: false,

@@ -13,102 +13,14 @@ const {
   normalizeCheckoutMethod,
   enforceCheckoutPolicy
 } = require('../utils/checkoutPolicy');
+const {
+  withUserOrderLock,
+  findRecentDuplicateOrder,
+  validateShippingAddress,
+  buildAuthoritativeOrderShippingFields
+} = require('../utils/orderConcurrency');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
-
-const DUPLICATE_ORDER_WINDOW_MS = 15000;
-const activeUserOrderLocks = new Map();
-
-/**
- * Serialize concurrent createOrder calls per user to prevent race duplicates
- * across async item verification and shipping rate lookups.
- */
-async function withUserOrderLock(userId, fn) {
-  const key = String(userId);
-  const previous = activeUserOrderLocks.get(key) || Promise.resolve();
-  let release;
-  const current = new Promise((resolve) => {
-    release = resolve;
-  });
-  const chained = previous.then(() => current, () => current);
-  activeUserOrderLocks.set(key, chained);
-
-  await previous.catch(() => {});
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (activeUserOrderLocks.get(key) === chained) {
-      activeUserOrderLocks.delete(key);
-    }
-  }
-}
-
-function normalizeOrderItemsSignature(items) {
-  if (!Array.isArray(items)) return '';
-  const qtyByProduct = new Map();
-  for (const item of items) {
-    const productId = String(item?.product?._id || item?.product || item?.productId || '').trim();
-    const quantity = Number(item?.quantity || 0);
-    if (!productId || !Number.isFinite(quantity)) continue;
-    qtyByProduct.set(productId, (qtyByProduct.get(productId) || 0) + quantity);
-  }
-  return Array.from(qtyByProduct.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([productId, quantity]) => `${productId}:${quantity}`)
-    .join('|');
-}
-
-async function findRecentDuplicateOrder({
-  userId,
-  phone,
-  deliveryPincode,
-  paymentMethod,
-  itemsPrice,
-  verifiedItems
-}) {
-  const windowStart = new Date(Date.now() - DUPLICATE_ORDER_WINDOW_MS);
-  const identityFilters = [{ user: userId }];
-
-  if (phone && deliveryPincode) {
-    identityFilters.push({
-      'shippingAddress.phone': phone,
-      deliveryPincode
-    });
-  }
-
-  const recentCandidates = await Order.find({
-    orderStatus: { $ne: 'Cancelled' },
-    createdAt: { $gte: windowStart },
-    paymentMethod,
-    itemsPrice,
-    $or: identityFilters
-  })
-    .sort({ createdAt: -1 })
-    .select('_id orderItems');
-
-  const targetSignature = normalizeOrderItemsSignature(verifiedItems);
-
-  return (
-    recentCandidates.find(
-      (candidate) => normalizeOrderItemsSignature(candidate.orderItems) === targetSignature
-    ) || null
-  );
-}
-
-function validateShippingAddress(shippingAddress) {
-  if (!shippingAddress || typeof shippingAddress !== 'object') {
-    return 'Shipping address is required';
-  }
-  const { street, city, state, zipCode, phone } = shippingAddress;
-  if (!street || !city || !state || !zipCode || !phone) {
-    return 'Street, city, state, pincode, and phone are required';
-  }
-  if (!/^\d{6}$/.test(String(zipCode).trim())) {
-    return 'Please provide a valid 6-digit pincode';
-  }
-  return null;
-}
 
 exports.createOrder = async (req, res, next) => {
   try {
@@ -118,6 +30,7 @@ exports.createOrder = async (req, res, next) => {
       orderItems,
       paymentInfo,
       deliveryMode = 'standard',
+      selectedDeliveryOptionId = '',
       deliveryPincode,
       deliveryLat,
       deliveryLng,
@@ -131,7 +44,7 @@ exports.createOrder = async (req, res, next) => {
       paymentMethod: normalizedMethod
     });
 
-    const addressErr = validateShippingAddress(shippingAddress);
+    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode);
     if (addressErr) {
       return res.status(400).json({ success: false, message: addressErr });
     }
@@ -178,14 +91,14 @@ exports.createOrder = async (req, res, next) => {
         { checkStock: true }
       );
 
-      // Enforce checkout rules (minOrderAmount, maxCodAmount) and authoritative COD fee
-      const { codFee } = await enforceCheckoutPolicy({
+      // Enforce checkout rules (minOrderAmount, maxCodAmount)
+      const { shippingEngine } = await enforceCheckoutPolicy({
         user: req.user,
         paymentMethod: normalizedMethod,
         itemsPrice
       });
 
-      // 2. Enforce 15-second duplicate order guard before shipping rate lookup & persistence
+      // 2. Enforce 45-second duplicate order guard before shipping rate lookup & persistence
       const preQuoteDuplicate = await findDuplicateWithinWindow(verifiedItems, itemsPrice);
       if (preQuoteDuplicate) {
         return preQuoteDuplicate;
@@ -194,13 +107,19 @@ exports.createOrder = async (req, res, next) => {
       // Always re-verify live shipping charge on the backend
       const quote = await computeShippingQuote({
         deliveryPincode: pincode,
+        city: shippingAddress.city,
+        state: shippingAddress.state,
+        country: shippingAddress.country || 'India',
         deliveryLat,
         deliveryLng,
         paymentMethod: normalizedMethod === 'COD' ? 'COD' : 'PREPAID',
         itemsPrice,
         packageSpecs
       });
-      const selectedOption = pickVerifiedDeliveryOption(quote, deliveryMode);
+      const selectedOption = pickVerifiedDeliveryOption(quote, {
+        selectedDeliveryOptionId,
+        deliveryMode
+      });
 
       // Re-check guards right before persisting in case of cross-user phone+pincode or multi-instance race
       const postQuoteMatch =
@@ -210,8 +129,13 @@ exports.createOrder = async (req, res, next) => {
         return postQuoteMatch;
       }
 
-      const shippingCharge = Number(selectedOption.shippingCharge || 0);
-      const totalPrice = Number((itemsPrice + shippingCharge + codFee).toFixed(2));
+      const shippingFields = buildAuthoritativeOrderShippingFields({
+        selectedOption,
+        quote,
+        normalizedMethod,
+        requireAdminCodConfirmation: shippingEngine?.requireAdminCodConfirmation !== false
+      });
+      const totalPrice = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
 
       const order = await Order.create({
         user: req.user.id,
@@ -227,21 +151,15 @@ exports.createOrder = async (req, res, next) => {
           city: String(shippingAddress.city).trim(),
           state: String(shippingAddress.state).trim(),
           zipCode: pincode,
-          country: shippingAddress.country || 'India',
+          country: String(shippingAddress.country || 'India').trim() || 'India',
           phone: normalizedPhone
         },
         paymentMethod: normalizedMethod,
         paymentInfo: normalizedMethod === 'RAZORPAY' ? paymentInfo : undefined,
         itemsPrice,
-        shippingPrice: shippingCharge,
-        shippingCharge,
-        codFee,
         taxPrice: 0,
         totalPrice,
-        deliveryMode: selectedOption.mode,
-        courierId: selectedOption.courierId,
-        courierName: selectedOption.courierName || '',
-        estimatedDelivery: selectedOption.estimatedDelivery || '',
+        ...shippingFields,
         deliveryPincode: pincode,
         deliveryLat:
           deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
@@ -251,7 +169,6 @@ exports.createOrder = async (req, res, next) => {
           deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
             ? Number(deliveryLng)
             : undefined,
-        shippingStatus: normalizedMethod === 'COD' ? 'Sync Pending' : 'Awaiting Payment',
         isPaid: false,
         orderNotes,
         idempotencyKey: normalizedIdempotencyKey || undefined
@@ -291,13 +208,19 @@ exports.createOrder = async (req, res, next) => {
     );
 
     if (normalizedMethod === 'COD') {
-      const syncedOrder = (await dispatchOrderToShiprocket(createdOrder._id)) || createdOrder;
-      await sendOrderConfirmationEmail(syncedOrder, req.user);
+      let finalOrder = createdOrder;
+      if (createdOrder.deliveryType === 'local_self' || createdOrder.codConfirmationStatus !== 'pending_confirmation') {
+        finalOrder = (await dispatchOrderToShiprocket(createdOrder._id)) || createdOrder;
+      }
+      await sendOrderConfirmationEmail(finalOrder, req.user);
 
       return res.status(201).json({
         success: true,
-        message: 'Order placed',
-        order: syncedOrder
+        message:
+          finalOrder.codConfirmationStatus === 'pending_confirmation'
+            ? 'COD Order placed — awaiting admin confirmation before dispatch'
+            : 'Order placed',
+        order: finalOrder
       });
     }
 
@@ -314,9 +237,11 @@ exports.createOrder = async (req, res, next) => {
 
 exports.getUserOrders = async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'private, no-store');
     const orders = await Order.find({ user: req.user.id })
       .sort({ createdAt: -1 })
-      .populate('orderItems.product', 'name images');
+      .populate('orderItems.product', 'name images')
+      .lean();
     res.json({ success: true, count: orders.length, orders });
   } catch (error) {
     next(error);
@@ -325,12 +250,15 @@ exports.getUserOrders = async (req, res, next) => {
 
 exports.getOrder = async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'private, no-store');
     const order = await Order.findById(req.params.id)
       .populate('user', 'name email')
-      .populate('orderItems.product', 'name images');
+      .populate('orderItems.product', 'name images')
+      .lean();
 
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (order.user._id.toString() !== req.user.id && req.user.role !== 'admin') {
+    const ownerId = String(order.user?._id || order.user || '');
+    if (ownerId !== String(req.user.id) && req.user.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 

@@ -1,10 +1,26 @@
 const LOCATION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const LOCATION_CACHE_MAX_ENTRIES = 1000;
+const REVERSE_FAILURE_CACHE_TTL_MS = 20 * 1000; // 20s short-lived backoff for failing coordinates
 const NOMINATIM_USER_AGENT = 'ZionBazaarStore/1.0 (support@zionbazaar.in)';
 const INDIAN_PINCODE_REGEX = /^[1-9]\d{5}$/;
 const REVERSE_GEOCODE_TIMEOUT_MS = 5000;
+const UPSTREAM_ERROR_BODY_MAX_CHARS = 300;
+const PLACE_OF_WORSHIP_MAX_DISTANCE_M = 35;
 
 const locationCache = new Map();
+
+function sanitizeLogText(value, maxLen = UPSTREAM_ERROR_BODY_MAX_CHARS) {
+  const clean = String(value || '')
+    .replace(/([?&](?:key|api_key|apiKey|token|secret)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  if (clean.length > maxLen) {
+    return `${clean.slice(0, maxLen)}...`;
+  }
+  return clean;
+}
 
 function getCachedLocation(key) {
   const entry = locationCache.get(key);
@@ -19,7 +35,7 @@ function getCachedLocation(key) {
   return entry.value;
 }
 
-function setCachedLocation(key, value) {
+function setCachedLocation(key, value, ttlMs = LOCATION_CACHE_TTL_MS) {
   if (locationCache.has(key)) {
     locationCache.delete(key);
   } else if (locationCache.size >= LOCATION_CACHE_MAX_ENTRIES) {
@@ -30,7 +46,7 @@ function setCachedLocation(key, value) {
   }
   locationCache.set(key, {
     value,
-    expiresAt: Date.now() + LOCATION_CACHE_TTL_MS,
+    expiresAt: Date.now() + ttlMs,
   });
 }
 
@@ -117,8 +133,23 @@ function fetchJsonWithTimeout(url, { headers = {}, timeoutMs = 8000, signal: ext
         signal: controller.signal,
       });
       if (!res.ok) {
-        const err = new Error(`Upstream HTTP ${res.status}`);
+        let rawBody = '';
+        try {
+          if (typeof res.text === 'function') {
+            rawBody = await res.text();
+          } else if (typeof res.json === 'function') {
+            const parsedErr = await res.json();
+            rawBody = parsedErr ? JSON.stringify(parsedErr) : '';
+          }
+        } catch (_) {}
+        const bodySnippet = sanitizeLogText(rawBody, UPSTREAM_ERROR_BODY_MAX_CHARS);
+        const err = new Error(
+          bodySnippet
+            ? `Upstream HTTP ${res.status}: ${bodySnippet}`
+            : `Upstream HTTP ${res.status}`
+        );
         err.status = res.status;
+        err.responseBody = bodySnippet;
         throw err;
       }
       return await res.json();
@@ -364,11 +395,39 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
   };
 }
 
+const PLACE_OF_WORSHIP_VALUE_REGEX =
+  /^(?:place_of_worship|temple|mandir|mosque|masjid|church|gurudwara|synagogue|shrine|monastery|chapel|cathedral)$/i;
+const PLACE_OF_WORSHIP_NAME_REGEX =
+  /\b(?:mandir|temple|derasar|masjid|mosque|church|gurudwara|synagogue|dargah|shrine|monastery|math|ashram)\b/i;
+
+function isPlaceOfWorshipPoi({ name = '', osmKey = '', osmValue = '', category = '', type = '' } = {}) {
+  const vals = [osmValue, type].map((v) => String(v || '').trim());
+  if (vals.some((v) => PLACE_OF_WORSHIP_VALUE_REGEX.test(v))) return true;
+  const keys = [osmKey, category].map((v) => String(v || '').trim().toLowerCase());
+  if (keys.includes('religion') || keys.includes('place_of_worship')) return true;
+  return PLACE_OF_WORSHIP_NAME_REGEX.test(String(name || ''));
+}
+
 function normalizeNominatimReverseResult(data, lat, lng) {
   if (!data || typeof data !== 'object' || data.error) return null;
   const addr = data.address && typeof data.address === 'object' ? data.address : {};
   const namedetails =
     data.namedetails && typeof data.namedetails === 'object' ? data.namedetails : {};
+
+  const objLat = Number(data.lat);
+  const objLng = Number(data.lon);
+  const objDistMeters =
+    Number.isFinite(objLat) && Number.isFinite(objLng)
+      ? haversineDistanceKm(lat, lng, objLat, objLng) * 1000
+      : null;
+
+  const isAllowedPoi = (candidateName) => {
+    if (!candidateName) return false;
+    if (!isPlaceOfWorshipPoi({ name: candidateName, category: data.category, type: data.type })) {
+      return true;
+    }
+    return objDistMeters !== null && objDistMeters <= PLACE_OF_WORSHIP_MAX_DISTANCE_M;
+  };
 
   const city = firstNonEmpty(
     addr.city,
@@ -382,7 +441,7 @@ function normalizeNominatimReverseResult(data, lat, lng) {
   const road = firstNonEmpty(addr.road, addr.pedestrian, addr.footway, addr.path);
   const pincode = extractIndianPincode(addr.postcode, data.display_name);
 
-  const explicitPoi = firstNonEmpty(
+  const rawExplicitPoi = firstNonEmpty(
     addr.amenity,
     addr.building,
     addr.hospital,
@@ -394,6 +453,7 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     addr.house_name,
     addr.public_building
   );
+  const explicitPoi = isAllowedPoi(rawExplicitPoi) ? rawExplicitPoi : '';
   const namedetailCandidate = firstNonEmpty(
     namedetails['name:en'],
     namedetails.name,
@@ -420,7 +480,8 @@ function normalizeNominatimReverseResult(data, lat, lng) {
   const cleanNamedetail =
     namedetailCandidate &&
     !adminMatches.has(namedetailCandidate.toLowerCase()) &&
-    !isPlusCode(namedetailCandidate)
+    !isPlusCode(namedetailCandidate) &&
+    isAllowedPoi(namedetailCandidate)
       ? namedetailCandidate
       : '';
   const buildingOrPoi = firstNonEmpty(explicitPoi, cleanNamedetail);
@@ -449,7 +510,7 @@ function normalizeNominatimReverseResult(data, lat, lng) {
   ]);
   const areaBits = granularAreaBits.length > 0 ? granularAreaBits : fallbackAreaBits;
 
-  const rawLandmark = firstNonEmpty(
+  const rawLandmarkCandidate = firstNonEmpty(
     addr.landmark,
     addr.attraction,
     addr.amenity,
@@ -461,6 +522,7 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     addr.commercial,
     addr.industrial
   );
+  const rawLandmark = isAllowedPoi(rawLandmarkCandidate) ? rawLandmarkCandidate : '';
   const subLocality = firstNonEmpty(
     addr.neighbourhood,
     addr.quarter,
@@ -639,6 +701,14 @@ function normalizePhotonReverseResult(data, lat, lng) {
   const props = data.features[0]?.properties;
   if (!props || typeof props !== 'object') return null;
 
+  const featCoords = data.features[0]?.geometry?.coordinates;
+  const featLng = Array.isArray(featCoords) && featCoords.length >= 2 ? Number(featCoords[0]) : NaN;
+  const featLat = Array.isArray(featCoords) && featCoords.length >= 2 ? Number(featCoords[1]) : NaN;
+  const featDistMeters =
+    Number.isFinite(featLat) && Number.isFinite(featLng)
+      ? haversineDistanceKm(lat, lng, featLat, featLng) * 1000
+      : null;
+
   const rawName = firstNonEmpty(props.name);
   const houseNumber = firstNonEmpty(props.housenumber);
   const street = firstNonEmpty(props.street);
@@ -656,6 +726,10 @@ function normalizePhotonReverseResult(data, lat, lng) {
   const osmKey = String(props.osm_key || '').trim().toLowerCase();
   const osmValue = String(props.osm_value || '').trim().toLowerCase();
 
+  const isWorshipPoi = isPlaceOfWorshipPoi({ name: rawName, osmKey, osmValue });
+  const isSuppressedWorshipPoi =
+    isWorshipPoi && (featDistMeters === null || featDistMeters > PLACE_OF_WORSHIP_MAX_DISTANCE_M);
+
   const isDistinctFromCityStateStreet =
     Boolean(rawName) &&
     !isPlusCode(rawName) &&
@@ -666,6 +740,7 @@ function normalizePhotonReverseResult(data, lat, lng) {
 
   const isPoiName =
     isDistinctFromCityStateStreet &&
+    !isSuppressedWorshipPoi &&
     ([
       'amenity',
       'shop',
@@ -693,7 +768,7 @@ function normalizePhotonReverseResult(data, lat, lng) {
       (rawName.toLowerCase() !== locality.toLowerCase() &&
         rawName.toLowerCase() !== district.toLowerCase()));
 
-  const isAreaName = isDistinctFromCityStateStreet && !isPoiName;
+  const isAreaName = isDistinctFromCityStateStreet && !isPoiName && !isSuppressedWorshipPoi;
 
   const line1Parts = dedupeParts([
     isPoiName ? rawName : '',
@@ -1061,8 +1136,8 @@ function normalizeGoogleSearchItem(item) {
 }
 
 const REVERSE_PROVIDER_TIMEOUT_MS = 3500;
-const REVERSE_RICH_PREFER_MS = 1200;
 const REVERSE_NOMINATIM_GRACE_MS = 850;
+const REVERSE_PHOTON_GRACE_MS = 450;
 
 function hasUsableReverseResult(loc) {
   if (!loc || typeof loc !== 'object') return false;
@@ -1128,9 +1203,10 @@ function mergeRichReverseResults(primary, secondary, { onlyFillAdmin = false } =
 }
 
 /**
- * Fires Nominatim (zoom=18&addressdetails=1&namedetails=1), Photon, and BigDataCloud
- * in parallel (each capped at 3.5s). Prefers rich building/landmark + pincode output
+ * Fires Nominatim (zoom=18&addressdetails=1&namedetails=1) and Photon
+ * in parallel (each capped at 3.5s) and merges rich street/building + pincode output
  * so worst-case resolution always finishes cleanly under 4s.
+ * (BigDataCloud reverse-geocode-client is browser-only and runs in frontend fallback.)
  */
 async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
   const raceController = new AbortController();
@@ -1143,9 +1219,6 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
   const photonUrl =
     `https://photon.komoot.io/reverse` +
     `?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&lang=en`;
-  const bdcUrl =
-    `https://api.bigdatacloud.net/data/reverse-geocode-client` +
-    `?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lng)}&localityLanguage=en`;
 
   const runProvider = async (name, url, headers, normalizeFn) => {
     try {
@@ -1159,7 +1232,7 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
       return hasUsableReverseResult(normalized) ? normalized : null;
     } catch (err) {
       if (err && err.name !== 'AbortError') {
-        console.warn(`[LocationReverse] ${name} provider failed:`, err.message);
+        console.warn(`[LocationReverse] ${name} provider failed:`, sanitizeLogText(err.message || String(err)));
       }
       return null;
     }
@@ -1167,14 +1240,10 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
 
   return new Promise((resolve) => {
     let finished = false;
-    let richPending = 2; // nominatim + photon
     let nominatimPending = true;
     let photonPending = true;
-    let totalPending = 3;
     let nomResult = null;
     let photonResult = null;
-    let bdcResult = null;
-    let richGraceTimer = null;
     let nomGraceTimer = null;
     let photonGraceTimer = null;
     let hardCapTimer = null;
@@ -1183,35 +1252,17 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
       if (nomResult && photonResult) {
         return mergeRichReverseResults(nomResult, photonResult);
       }
-      if (nomResult) return mergeRichReverseResults(nomResult, bdcResult, { onlyFillAdmin: true });
-      if (photonResult) return mergeRichReverseResults(photonResult, bdcResult, { onlyFillAdmin: true });
-      return bdcResult || null;
+      return nomResult || photonResult || null;
     };
 
     const finalize = (winner) => {
       if (finished) return;
       finished = true;
-      if (richGraceTimer) clearTimeout(richGraceTimer);
       if (nomGraceTimer) clearTimeout(nomGraceTimer);
       if (photonGraceTimer) clearTimeout(photonGraceTimer);
       if (hardCapTimer) clearTimeout(hardCapTimer);
       try { raceController.abort(); } catch (_) {}
       resolve(winner || pickBestSoFar() || null);
-    };
-
-    const startRichGraceIfReady = () => {
-      if (finished || !bdcResult) return;
-      if (richPending <= 0) {
-        finalize(pickBestSoFar());
-        return;
-      }
-      if (!richGraceTimer) {
-        const elapsed = Date.now() - startedAt;
-        const remainingPreferMs = Math.max(0, REVERSE_RICH_PREFER_MS - elapsed);
-        richGraceTimer = setTimeout(() => {
-          finalize(pickBestSoFar());
-        }, remainingPreferMs);
-      }
     };
 
     const startedAt = Date.now();
@@ -1226,8 +1277,6 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
       normalizeNominatimReverseResult
     ).then((res) => {
       nominatimPending = false;
-      richPending -= 1;
-      totalPending -= 1;
       if (res) {
         nomResult = res;
         if (photonResult) {
@@ -1237,12 +1286,12 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
         // If Nominatim already found a building/POI + pincode, or Photon is done, finalize immediately;
         // otherwise briefly give Photon up to 450ms in case Photon has a nearby named POI
         if ((res.building && res.pincode) || !photonPending) {
-          finalize(mergeRichReverseResults(nomResult, bdcResult, { onlyFillAdmin: true }));
+          finalize(nomResult);
           return;
         }
         if (!photonGraceTimer) {
           const elapsed = Date.now() - startedAt;
-          const remaining = Math.max(0, Math.min(450, providerTimeoutMs - elapsed - 50));
+          const remaining = Math.max(0, Math.min(REVERSE_PHOTON_GRACE_MS, providerTimeoutMs - elapsed - 50));
           photonGraceTimer = setTimeout(() => {
             finalize(pickBestSoFar());
           }, remaining);
@@ -1250,11 +1299,10 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
         return;
       }
       if (photonResult) {
-        finalize(mergeRichReverseResults(photonResult, bdcResult, { onlyFillAdmin: true }));
+        finalize(photonResult);
         return;
       }
-      if (totalPending <= 0) finalize(bdcResult);
-      else startRichGraceIfReady();
+      if (!photonPending) finalize(null);
     });
 
     runProvider(
@@ -1264,8 +1312,6 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
       normalizePhotonReverseResult
     ).then((res) => {
       photonPending = false;
-      richPending -= 1;
-      totalPending -= 1;
       if (res) {
         photonResult = res;
         if (nomResult) {
@@ -1274,7 +1320,7 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
         }
         // If Photon already has pincode + building/road, return immediately; otherwise give Nominatim a brief grace window
         if ((res.pincode && (res.building || res.addressLine1)) || !nominatimPending) {
-          finalize(mergeRichReverseResults(photonResult, bdcResult, { onlyFillAdmin: true }));
+          finalize(photonResult);
           return;
         }
         if (!nomGraceTimer) {
@@ -1287,26 +1333,10 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
         return;
       }
       if (nomResult) {
-        finalize(mergeRichReverseResults(nomResult, bdcResult, { onlyFillAdmin: true }));
+        finalize(nomResult);
         return;
       }
-      if (totalPending <= 0) finalize(pickBestSoFar());
-      else startRichGraceIfReady();
-    });
-
-    runProvider(
-      'BigDataCloud',
-      bdcUrl,
-      { Accept: 'application/json' },
-      normalizeBigDataCloudReverseResult
-    ).then((res) => {
-      totalPending -= 1;
-      if (res) {
-        bdcResult = res;
-        startRichGraceIfReady();
-      } else if (totalPending <= 0) {
-        finalize(pickBestSoFar());
-      }
+      if (!nominatimPending) finalize(null);
     });
   });
 }
@@ -1316,11 +1346,7 @@ async function raceReverseGeocodeProviders(lat, lng, fetchFn = fetch) {
  * Public config indicating whether Google Maps JS or free OpenStreetMap is active.
  */
 exports.getMapConfig = (req, res) => {
-  const googleKey = (
-    process.env.GOOGLE_MAPS_BROWSER_KEY ||
-    process.env.GOOGLE_MAPS_API_KEY ||
-    ''
-  ).trim();
+  const googleKey = String(process.env.GOOGLE_MAPS_BROWSER_KEY || '').trim();
   res.set('Cache-Control', 'public, max-age=60');
   return res.status(200).json({
     success: true,
@@ -1365,6 +1391,14 @@ exports.reverseGeocode = async (req, res, next) => {
       return res.status(200).json({ success: true, ...cached });
     }
 
+    const failureCacheKey = `revfail:${cacheKey}`;
+    if (getCachedLocation(failureCacheKey)) {
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to fetch address for these coordinates right now. Please enter address manually.',
+      });
+    }
+
     let resolved = null;
 
     if (googleApiKey) {
@@ -1384,22 +1418,62 @@ exports.reverseGeocode = async (req, res, next) => {
                 `&radius=35&language=en&key=${encodeURIComponent(googleApiKey)}`;
               const pData = await fetchJsonWithTimeout(nearbyUrl, { timeoutMs: 1800 });
               if (pData?.status === 'OK' && Array.isArray(pData.results)) {
-                nearbyPlace = pData.results.find((place) => {
+                const eligiblePlaces = pData.results.filter((place) => {
                   if (!place || !place.name || isPlusCode(place.name)) return false;
                   const types = Array.isArray(place.types) ? place.types : [];
-                  return !types.every((t) =>
+                  if (types.every((t) =>
                     ['locality', 'political', 'administrative_area_level_1', 'administrative_area_level_2', 'country'].includes(t)
-                  );
-                }) || null;
+                  )) {
+                    return false;
+                  }
+                  const isWorship =
+                    types.some((t) =>
+                      ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue'].includes(t)
+                    ) || PLACE_OF_WORSHIP_NAME_REGEX.test(place.name);
+                  if (isWorship) {
+                    const pLat = Number(place.geometry?.location?.lat);
+                    const pLng = Number(place.geometry?.location?.lng);
+                    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return false;
+                    return haversineDistanceKm(lat, lng, pLat, pLng) * 1000 <= PLACE_OF_WORSHIP_MAX_DISTANCE_M;
+                  }
+                  return true;
+                });
+                nearbyPlace =
+                  eligiblePlaces.find((place) => {
+                    const types = Array.isArray(place.types) ? place.types : [];
+                    return !types.some((t) =>
+                      ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue'].includes(t)
+                    ) && !PLACE_OF_WORSHIP_NAME_REGEX.test(place.name);
+                  }) ||
+                  eligiblePlaces[0] ||
+                  null;
+              } else if (pData?.status && pData.status !== 'ZERO_RESULTS') {
+                console.warn(
+                  '[LocationReverse] Google Places Nearby Search non-OK status:',
+                  pData.status,
+                  sanitizeLogText(pData.error_message || '')
+                );
               }
-            } catch (_nearbyErr) {
-              // Places Nearby Search is an optional enhancement; never block Geocoding
+            } catch (nearbyErr) {
+              console.warn(
+                '[LocationReverse] Google Places Nearby Search failed:',
+                sanitizeLogText(nearbyErr?.message || String(nearbyErr || ''))
+              );
             }
           }
           resolved = normalizeGoogleReverseResult(gData.results, lat, lng, { nearbyPlace });
+        } else {
+          console.warn(
+            '[LocationReverse] Google Geocoding non-OK status:',
+            gData?.status || 'EMPTY_RESPONSE',
+            sanitizeLogText(gData?.error_message || '')
+          );
         }
       } catch (err) {
-        console.warn('[LocationReverse] Google Geocoding fallback triggered:', err.message);
+        console.warn(
+          '[LocationReverse] Google Geocoding fallback triggered:',
+          sanitizeLogText(err?.message || String(err || ''))
+        );
       }
     }
 
@@ -1408,6 +1482,7 @@ exports.reverseGeocode = async (req, res, next) => {
     }
 
     if (!resolved) {
+      setCachedLocation(failureCacheKey, { failed: true }, REVERSE_FAILURE_CACHE_TTL_MS);
       return res.status(502).json({
         success: false,
         message: 'Unable to fetch address for these coordinates right now. Please enter address manually.',
@@ -1660,11 +1735,15 @@ exports.searchLocations = async (req, res, next) => {
           candidates.push(
             ...pData.results.slice(0, 8).map(normalizeGooglePlaceSearchItem).filter(Boolean)
           );
-        } else if (pData?.status === 'REQUEST_DENIED' || pData?.status === 'OVER_QUERY_LIMIT') {
-          console.warn('[LocationSearch] Google Places unavailable:', pData.status);
+        } else if (pData?.status && pData.status !== 'ZERO_RESULTS') {
+          console.warn(
+            '[LocationSearch] Google Places non-OK status:',
+            pData.status,
+            sanitizeLogText(pData.error_message || '')
+          );
         }
       } catch (err) {
-        console.warn('[LocationSearch] Google Places search warning:', err.message);
+        console.warn('[LocationSearch] Google Places search warning:', sanitizeLogText(err?.message || String(err || '')));
       }
 
       if (candidates.length === 0) {
@@ -1679,9 +1758,15 @@ exports.searchLocations = async (req, res, next) => {
             candidates.push(
               ...gData.results.slice(0, 6).map(normalizeGoogleSearchItem).filter(Boolean)
             );
+          } else if (gData?.status && gData.status !== 'ZERO_RESULTS') {
+            console.warn(
+              '[LocationSearch] Google Geocoding non-OK status:',
+              gData.status,
+              sanitizeLogText(gData.error_message || '')
+            );
           }
         } catch (err) {
-          console.warn('[LocationSearch] Google Geocoding fallback triggered:', err.message);
+          console.warn('[LocationSearch] Google Geocoding fallback triggered:', sanitizeLogText(err?.message || String(err || '')));
         }
       }
     }
@@ -1773,7 +1858,9 @@ exports.lookupPincode = async (req, res, next) => {
 
 exports._testHelpers = {
   locationCache,
+  sanitizeLogText,
   parseLatLng,
+  isPlaceOfWorshipPoi,
   extractIndianPincode,
   isPlusCode,
   stripPlusCodesAndCoords,

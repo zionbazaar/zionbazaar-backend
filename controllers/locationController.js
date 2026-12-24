@@ -6,6 +6,34 @@ const INDIAN_PINCODE_REGEX = /^[1-9]\d{5}$/;
 const REVERSE_GEOCODE_TIMEOUT_MS = 5000;
 const UPSTREAM_ERROR_BODY_MAX_CHARS = 300;
 const PLACE_OF_WORSHIP_MAX_DISTANCE_M = 35;
+const GEOCODE_SPECIFIC_POI_MAX_DISTANCE_M = 30;
+const NEARBY_PLACE_MAX_DISTANCE_M = 40;
+const NEARBY_PLACE_SEARCH_RADIUS_M = 60;
+const NEARBY_SUGGESTIONS_MAX_DISTANCE_M = 60;
+const NEARBY_SUGGESTIONS_MAX_COUNT = 4;
+const GENERIC_GOOGLE_PLACE_TYPES = new Set([
+  'locality',
+  'sublocality',
+  'sublocality_level_1',
+  'sublocality_level_2',
+  'sublocality_level_3',
+  'sublocality_level_4',
+  'sublocality_level_5',
+  'neighborhood',
+  'colloquial_area',
+  'political',
+  'administrative_area_level_1',
+  'administrative_area_level_2',
+  'administrative_area_level_3',
+  'administrative_area_level_4',
+  'administrative_area_level_5',
+  'country',
+  'postal_code',
+  'route',
+  'street_address',
+  'intersection',
+  'plus_code',
+]);
 
 const locationCache = new Map();
 
@@ -191,6 +219,53 @@ function stripPlusCodesAndCoords(value) {
   return clean.replace(/\s{2,}/g, ' ').replace(/^,\s*|,\s*$/g, '').trim();
 }
 
+function cleanFormattedAddressTokens(rawAddress, { city = '', state = '', pincode = '' } = {}) {
+  const cleanedRaw = stripPlusCodesAndCoords(String(rawAddress || ''))
+    .replace(/,\s*India\s*$/i, '')
+    .trim();
+  if (!cleanedRaw) return '';
+
+  const segments = cleanedRaw
+    .split(',')
+    .map((part) => part.replace(/\s+/g, ' ').trim())
+    .filter((part) => part && part.toLowerCase() !== 'india' && !isPlusCode(part) && !RAW_COORDS_REGEX.test(part));
+
+  if (segments.length === 0) return '';
+
+  const stateLower = String(state || '').trim().toLowerCase();
+  const pinClean = String(pincode || '').trim();
+  let combinedStateLower = '';
+  let combinedPin = '';
+
+  const normalizedSegments = segments.map((seg) => {
+    const statePinMatch = seg.match(/^(.+?)\s*(?:-|\s)\s*([1-9]\d{5})$/);
+    if (statePinMatch) {
+      const leftPart = statePinMatch[1].trim();
+      const rightPin = statePinMatch[2].trim();
+      if (!stateLower || leftPart.toLowerCase() === stateLower || /^[a-z\s]+$/i.test(leftPart)) {
+        combinedStateLower = leftPart.toLowerCase();
+        combinedPin = rightPin;
+        return `${leftPart} ${rightPin}`;
+      }
+    }
+    return seg;
+  });
+
+  const seen = new Set();
+  const out = [];
+
+  for (const seg of normalizedSegments) {
+    const lower = seg.toLowerCase();
+    if (combinedStateLower && lower === combinedStateLower) continue;
+    if (combinedPin && seg === combinedPin) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(seg);
+  }
+
+  return out.join(', ');
+}
+
 function buildPrimaryTitle(buildingOrPoi, subLocality, road, city, state) {
   const poi = stripPlusCodesAndCoords(buildingOrPoi);
   const sub = stripPlusCodesAndCoords(subLocality);
@@ -246,13 +321,44 @@ function findGoogleComponentAcrossResults(results, types) {
   return '';
 }
 
-function isUsableGooglePoi(name, city, state) {
+function extractGoogleGeoContext(results) {
+  const city = firstNonEmpty(
+    findGoogleComponentAcrossResults(results, ['locality']),
+    findGoogleComponentAcrossResults(results, ['administrative_area_level_3']),
+    findGoogleComponentAcrossResults(results, ['administrative_area_level_2'])
+  );
+  const state = findGoogleComponentAcrossResults(results, ['administrative_area_level_1']);
+  const subloc3 = findGoogleComponentAcrossResults(results, ['sublocality_level_3']);
+  const subloc2 = findGoogleComponentAcrossResults(results, [
+    'sublocality_level_2',
+    'neighborhood',
+  ]);
+  const subloc1 = findGoogleComponentAcrossResults(results, [
+    'sublocality_level_1',
+    'sublocality',
+  ]);
+  return {
+    city,
+    state,
+    subloc3,
+    subloc2,
+    subloc1,
+    sublocalities: dedupeParts([subloc3, subloc2, subloc1]),
+  };
+}
+
+function isUsableGooglePoi(name, city, state, sublocalities = []) {
   const clean = stripPlusCodesAndCoords(name);
   if (!clean) return false;
   const lower = clean.toLowerCase();
   if (lower === 'india' || lower === 'unnamed road') return false;
   if (city && lower === city.toLowerCase()) return false;
   if (state && lower === state.toLowerCase()) return false;
+  if (Array.isArray(sublocalities)) {
+    for (const sub of sublocalities) {
+      if (sub && lower === String(sub).trim().toLowerCase()) return false;
+    }
+  }
   return true;
 }
 
@@ -269,12 +375,14 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
   );
   const scanOrder = nonPlusResults.length > 0 ? [...nonPlusResults, ...results] : results;
 
-  const city = firstNonEmpty(
-    findGoogleComponentAcrossResults(scanOrder, ['locality']),
-    findGoogleComponentAcrossResults(scanOrder, ['administrative_area_level_3']),
-    findGoogleComponentAcrossResults(scanOrder, ['administrative_area_level_2'])
-  );
-  const state = findGoogleComponentAcrossResults(scanOrder, ['administrative_area_level_1']);
+  const {
+    city,
+    state,
+    subloc3,
+    subloc2,
+    subloc1,
+    sublocalities: sublocParts,
+  } = extractGoogleGeoContext(scanOrder);
 
   const subpremise = findGoogleComponentAcrossResults(scanOrder, ['subpremise']);
   const premise = findGoogleComponentAcrossResults(scanOrder, ['premise']);
@@ -282,25 +390,31 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
     'point_of_interest',
     'establishment',
   ]);
-  const nearbyName = options?.nearbyPlace?.name
-    ? stripPlusCodesAndCoords(options.nearbyPlace.name)
-    : '';
-  const poi = firstNonEmpty(
-    isUsableGooglePoi(rawPoi, city, state) ? rawPoi : '',
-    isUsableGooglePoi(nearbyName, city, state) ? nearbyName : ''
-  );
 
   const streetNumber = findGoogleComponentAcrossResults(scanOrder, ['street_number']);
   const route = findGoogleComponentAcrossResults(scanOrder, ['route']);
-  const subloc3 = findGoogleComponentAcrossResults(scanOrder, ['sublocality_level_3']);
-  const subloc2 = findGoogleComponentAcrossResults(scanOrder, [
-    'sublocality_level_2',
-    'neighborhood',
-  ]);
-  const subloc1 = findGoogleComponentAcrossResults(scanOrder, [
-    'sublocality_level_1',
-    'sublocality',
-  ]);
+
+  const nearbyName = options?.nearbyPlace?.name
+    ? stripPlusCodesAndCoords(options.nearbyPlace.name)
+    : '';
+  const usableNearby = isUsableGooglePoi(nearbyName, city, state, sublocParts)
+    ? nearbyName
+    : '';
+  const usableClosestGooglePoi =
+    options?.closestGooglePoiName &&
+    isUsableGooglePoi(options.closestGooglePoiName, city, state, sublocParts)
+      ? stripPlusCodesAndCoords(options.closestGooglePoiName)
+      : '';
+  const usablePremise =
+    isUsableGooglePoi(premise, city, state, sublocParts) && !/^\d+$/.test(premise)
+      ? premise
+      : '';
+  const usableRawPoi = isUsableGooglePoi(rawPoi, city, state, sublocParts) ? rawPoi : '';
+
+  const preferNearby = Boolean(options?.preferNearbyPlace && usableNearby);
+  const poi = preferNearby
+    ? usableNearby
+    : firstNonEmpty(usableClosestGooglePoi, usableRawPoi, usableNearby);
 
   const rawFormattedList = scanOrder
     .map((r) => stripPlusCodesAndCoords(r.formatted_address))
@@ -312,27 +426,28 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
     ...scanOrder.map((r) => r.formatted_address)
   );
 
-  const buildingOrPoi = firstNonEmpty(
-    isUsableGooglePoi(premise, city, state) ? premise : '',
-    poi,
-    subpremise
-  );
+  const buildingOrPoi = preferNearby
+    ? usableNearby
+    : firstNonEmpty(usableClosestGooglePoi, usablePremise, poi, subpremise);
   const area = firstNonEmpty(subloc3, subloc2, subloc1, buildingOrPoi, city, state);
 
-  const streetParts = dedupeParts([
-    subpremise,
-    premise,
-    poi && poi.toLowerCase() !== premise.toLowerCase() ? poi : '',
-    streetNumber,
-    route,
-  ]);
+  const streetParts = preferNearby
+    ? dedupeParts([subpremise, usableNearby, streetNumber, route])
+    : dedupeParts([
+        subpremise,
+        usableClosestGooglePoi || usablePremise,
+        poi && poi.toLowerCase() !== (usableClosestGooglePoi || usablePremise).toLowerCase()
+          ? poi
+          : '',
+        streetNumber,
+        route,
+      ]);
   let addressLine1 = streetParts.join(', ');
   if (!addressLine1) {
     addressLine1 = firstNonEmpty(subloc3, subloc2, subloc1, nearbyName, city);
   }
 
   const line1Lower = addressLine1.toLowerCase();
-  const sublocParts = dedupeParts([subloc3, subloc2, subloc1]);
   const line2Parts = sublocParts.filter(
     (p) =>
       !line1Lower.includes(p.toLowerCase()) &&
@@ -340,17 +455,15 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
   );
   const addressLine2 = line2Parts.join(', ');
 
-  const structuredFormatted = dedupeParts([
-    addressLine1,
-    addressLine2,
-    city,
-    state,
-    pincode,
-  ]).join(', ');
+  const structuredFormatted = cleanFormattedAddressTokens(
+    dedupeParts([addressLine1, addressLine2, city, state, pincode]).join(', '),
+    { city, state, pincode }
+  );
 
   const bestFormatted = rawFormattedList[0] || '';
   let formattedAddress = structuredFormatted;
   if (
+    !preferNearby &&
     bestFormatted &&
     bestFormatted.toLowerCase() !== city.toLowerCase() &&
     bestFormatted.toLowerCase() !== state.toLowerCase()
@@ -364,7 +477,9 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
       formattedAddress = bestFormatted;
     }
   }
-  formattedAddress = stripPlusCodesAndCoords(formattedAddress) || structuredFormatted;
+  formattedAddress =
+    cleanFormattedAddressTokens(formattedAddress, { city, state, pincode }) ||
+    structuredFormatted;
 
   if (!formattedAddress && !city && !state && !pincode) return null;
 
@@ -376,15 +491,18 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
     state
   );
 
+  const cleanLine1 = cleanFormattedAddressTokens(addressLine1, { city, state, pincode }) || addressLine1;
+  const cleanLine2 = cleanFormattedAddressTokens(addressLine2, { city, state, pincode }) || addressLine2;
+
   return {
     formattedAddress,
     primaryTitle,
     building: buildingOrPoi.slice(0, 120),
     area: (area || city || 'Selected Location').slice(0, 120),
-    addressLine1: addressLine1.slice(0, 200),
-    addressLine2: addressLine2.slice(0, 200),
+    addressLine1: cleanLine1.slice(0, 200),
+    addressLine2: cleanLine2.slice(0, 200),
     landmark:
-      poi && !line1Lower.includes(poi.toLowerCase())
+      poi && !cleanLine1.toLowerCase().includes(poi.toLowerCase())
         ? poi.slice(0, 120)
         : '',
     city: city.slice(0, 80),
@@ -392,6 +510,9 @@ function normalizeGoogleReverseResult(resultOrResults, lat, lng, options = {}) {
     pincode,
     lat,
     lng,
+    nearbySuggestions: Array.isArray(options?.nearbySuggestions)
+      ? options.nearbySuggestions
+      : [],
   };
 }
 
@@ -573,16 +694,13 @@ function normalizeNominatimReverseResult(data, lat, lng) {
       ? rawLandmark
       : '';
 
-  const structuredFormatted = dedupeParts([
-    addressLine1,
-    addressLine2,
-    city,
-    state,
-    pincode,
-  ]).join(', ');
+  const structuredFormatted = cleanFormattedAddressTokens(
+    dedupeParts([addressLine1, addressLine2, city, state, pincode]).join(', '),
+    { city, state, pincode }
+  );
   const formattedAddress =
     structuredFormatted ||
-    stripPlusCodesAndCoords(String(data.display_name || '').replace(/,\s*India\s*$/i, ''));
+    cleanFormattedAddressTokens(data.display_name || '', { city, state, pincode });
 
   if (!formattedAddress && !city && !state) return null;
 
@@ -593,20 +711,40 @@ function normalizeNominatimReverseResult(data, lat, lng) {
     city,
     state
   );
+  const fallbackPoiLat = Number.isFinite(objLat) ? objLat : lat;
+  const fallbackPoiLng = Number.isFinite(objLng) ? objLng : lng;
+  const fallbackDistM = objDistMeters !== null ? Math.round(objDistMeters) : 0;
+  const nearbySuggestions =
+    buildingOrPoi && fallbackDistM <= NEARBY_SUGGESTIONS_MAX_DISTANCE_M
+      ? [
+          {
+            name: buildingOrPoi.slice(0, 120),
+            subtitle: cleanFormattedAddressTokens(
+              dedupeParts([road, subLocality, city]).join(', '),
+              { city, state, pincode }
+            ).slice(0, 120),
+            lat: fallbackPoiLat,
+            lng: fallbackPoiLng,
+            distanceM: fallbackDistM,
+            category: inferGooglePlaceCategory([data.type, data.category].filter(Boolean), buildingOrPoi),
+          },
+        ]
+      : [];
 
   return {
     formattedAddress,
     primaryTitle,
     building: buildingOrPoi.slice(0, 120),
     area: (area || city || 'Selected Location').slice(0, 120),
-    addressLine1: addressLine1.slice(0, 200),
-    addressLine2: addressLine2.slice(0, 200),
+    addressLine1: (cleanFormattedAddressTokens(addressLine1, { city, state, pincode }) || addressLine1).slice(0, 200),
+    addressLine2: (cleanFormattedAddressTokens(addressLine2, { city, state, pincode }) || addressLine2).slice(0, 200),
     landmark: landmark.slice(0, 120),
     city: city.slice(0, 80),
     state: state.slice(0, 80),
     pincode,
     lat,
     lng,
+    nearbySuggestions,
   };
 }
 
@@ -664,13 +802,10 @@ function normalizeBigDataCloudReverseResult(data, lat, lng) {
     city && city.toLowerCase() !== addressLine1.toLowerCase() ? city : '',
   ]).join(', ');
 
-  const formattedAddress = dedupeParts([
-    addressLine1,
-    addressLine2,
-    city,
-    state,
-    pincode,
-  ]).join(', ');
+  const formattedAddress = cleanFormattedAddressTokens(
+    dedupeParts([addressLine1, addressLine2, city, state, pincode]).join(', '),
+    { city, state, pincode }
+  );
 
   if (!formattedAddress && !city && !state && !pincode) return null;
 
@@ -690,6 +825,7 @@ function normalizeBigDataCloudReverseResult(data, lat, lng) {
     pincode,
     lat,
     lng,
+    nearbySuggestions: [],
   };
 }
 
@@ -818,13 +954,10 @@ function normalizePhotonReverseResult(data, lat, lng) {
     state
   );
 
-  const formattedAddress = dedupeParts([
-    addressLine1,
-    addressLine2,
-    city,
-    state,
-    pincode,
-  ]).join(', ');
+  const formattedAddress = cleanFormattedAddressTokens(
+    dedupeParts([addressLine1, addressLine2, city, state, pincode]).join(', '),
+    { city, state, pincode }
+  );
 
   if (!formattedAddress && !city && !state && !pincode) return null;
 
@@ -835,20 +968,40 @@ function normalizePhotonReverseResult(data, lat, lng) {
     city,
     state
   );
+  const featLatClean = Number.isFinite(featLat) ? featLat : lat;
+  const featLngClean = Number.isFinite(featLng) ? featLng : lng;
+  const featDistM = featDistMeters !== null ? Math.round(featDistMeters) : 0;
+  const nearbySuggestions =
+    isPoiName && featDistM <= NEARBY_SUGGESTIONS_MAX_DISTANCE_M
+      ? [
+          {
+            name: rawName.slice(0, 120),
+            subtitle: cleanFormattedAddressTokens(
+              dedupeParts([street, subLocality, city]).join(', '),
+              { city, state, pincode }
+            ).slice(0, 120),
+            lat: featLatClean,
+            lng: featLngClean,
+            distanceM: featDistM,
+            category: inferGooglePlaceCategory([osmKey, osmValue].filter(Boolean), rawName),
+          },
+        ]
+      : [];
 
   return {
     formattedAddress,
     primaryTitle,
     building: isPoiName ? rawName.slice(0, 120) : '',
     area: (area || city || 'Selected Location').slice(0, 120),
-    addressLine1: addressLine1.slice(0, 200),
-    addressLine2: addressLine2.slice(0, 200),
+    addressLine1: (cleanFormattedAddressTokens(addressLine1, { city, state, pincode }) || addressLine1).slice(0, 200),
+    addressLine2: (cleanFormattedAddressTokens(addressLine2, { city, state, pincode }) || addressLine2).slice(0, 200),
     landmark: landmark.slice(0, 120),
     city: city.slice(0, 80),
     state: state.slice(0, 80),
     pincode,
     lat,
     lng,
+    nearbySuggestions,
   };
 }
 
@@ -972,13 +1125,16 @@ async function enrichResolvedLocationFromPincode(resolved) {
     ).slice(0, 120);
     const addressLine1 = firstNonEmpty(resolved.addressLine1, area, city).slice(0, 200);
     const formattedAddress =
-      dedupeParts([
-        addressLine1,
-        resolved.addressLine2,
-        city,
-        state,
-        cleanPin,
-      ]).join(', ') || resolved.formattedAddress;
+      cleanFormattedAddressTokens(
+        dedupeParts([
+          addressLine1,
+          resolved.addressLine2,
+          city,
+          state,
+          cleanPin,
+        ]).join(', '),
+        { city, state, pincode: cleanPin }
+      ) || resolved.formattedAddress;
 
     return {
       ...resolved,
@@ -1178,14 +1334,15 @@ function mergeRichReverseResults(primary, secondary, { onlyFillAdmin = false } =
     'Selected Delivery Area'
   );
   const landmark = firstNonEmpty(primary.landmark, onlyFillAdmin ? '' : secondary.landmark);
-  const formattedAddress = dedupeParts([
-    addressLine1,
-    addressLine2,
-    city,
-    state,
-    pincode,
-  ]).join(', ') || firstNonEmpty(primary.formattedAddress, secondary.formattedAddress);
+  const formattedAddress = cleanFormattedAddressTokens(
+    dedupeParts([addressLine1, addressLine2, city, state, pincode]).join(', '),
+    { city, state, pincode }
+  ) || firstNonEmpty(primary.formattedAddress, secondary.formattedAddress);
   const primaryTitle = buildPrimaryTitle(building, area, addressLine1, city, state);
+  const nearbySuggestions = mergeNearbySuggestionsList(
+    primary.nearbySuggestions,
+    onlyFillAdmin ? [] : secondary.nearbySuggestions
+  );
 
   return {
     ...primary,
@@ -1199,6 +1356,7 @@ function mergeRichReverseResults(primary, secondary, { onlyFillAdmin = false } =
     state,
     pincode,
     formattedAddress,
+    nearbySuggestions,
   };
 }
 
@@ -1355,17 +1513,268 @@ exports.getMapConfig = (req, res) => {
   });
 };
 
-function hasGoogleBuildingOrPoiResult(results) {
-  if (!Array.isArray(results)) return false;
-  return results.some((r) =>
-    Array.isArray(r?.address_components) &&
-    r.address_components.some(
-      (c) =>
-        Array.isArray(c.types) &&
-        c.types.some((t) => ['premise', 'point_of_interest', 'establishment'].includes(t)) &&
-        !isPlusCode(c.long_name)
+function inferGooglePlaceCategory(types = [], name = '') {
+  const lowerTypes = Array.isArray(types)
+    ? types.map((t) => String(t || '').trim().toLowerCase())
+    : [];
+  const cleanName = String(name || '').trim();
+
+  if (
+    lowerTypes.some((t) =>
+      ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue', 'religion'].includes(t)
+    ) ||
+    PLACE_OF_WORSHIP_NAME_REGEX.test(cleanName)
+  ) {
+    return 'worship';
+  }
+  if (
+    lowerTypes.some((t) =>
+      ['hospital', 'doctor', 'clinic', 'pharmacy', 'drugstore', 'health', 'dentist', 'healthcare'].includes(t)
+    ) ||
+    /\b(?:hospital|clinic|medical|pharmacy|chemist|diagnostic)\b/i.test(cleanName)
+  ) {
+    return 'hospital';
+  }
+  if (
+    lowerTypes.some((t) =>
+      ['restaurant', 'cafe', 'bakery', 'meal_takeaway', 'meal_delivery', 'food', 'bar'].includes(t)
+    ) ||
+    /\b(?:restaurant|hotel|cafe|bakery|dhaba|biryani|kitchen|sweets)\b/i.test(cleanName)
+  ) {
+    return 'restaurant';
+  }
+  if (
+    lowerTypes.some((t) =>
+      ['premise', 'subpremise', 'apartment', 'real_estate_agency', 'apartments'].includes(t)
+    ) ||
+    /\b(?:apartment|apartments|apt|residency|heights|tower|towers|society|chs|wing|villa|bungalow|complex|arcade|plaza|bhavan|niwas|house|enclave|meadows)\b/i.test(
+      cleanName
     )
-  );
+  ) {
+    return 'apartment';
+  }
+  if (lowerTypes.some((t) => ['school', 'university', 'college', 'library'].includes(t))) {
+    return 'school';
+  }
+  if (lowerTypes.some((t) => ['bank', 'atm', 'finance'].includes(t))) {
+    return 'bank';
+  }
+  if (lowerTypes.some((t) => ['lodging', 'hotel'].includes(t))) {
+    return 'hotel';
+  }
+  if (
+    lowerTypes.some((t) =>
+      [
+        'store',
+        'supermarket',
+        'grocery_or_supermarket',
+        'shopping_mall',
+        'clothing_store',
+        'electronics_store',
+        'hardware_store',
+        'convenience_store',
+        'jewelry_store',
+        'shoe_store',
+        'furniture_store',
+        'home_goods_store',
+        'department_store',
+        'shop',
+      ].includes(t)
+    ) ||
+    /\b(?:store|mart|kirana|traders|emporium|collection|enterprise|enterprises|shop|bazaar)\b/i.test(
+      cleanName
+    )
+  ) {
+    return 'shop';
+  }
+  return 'landmark';
+}
+
+function mergeNearbySuggestionsList(...lists) {
+  const byName = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || !item.name) continue;
+      const key = String(item.name).trim().toLowerCase();
+      if (!key) continue;
+      const existing = byName.get(key);
+      if (!existing || Number(item.distanceM) < Number(existing.distanceM)) {
+        byName.set(key, item);
+      }
+    }
+  }
+  return Array.from(byName.values())
+    .sort((a, b) => Number(a.distanceM) - Number(b.distanceM))
+    .slice(0, NEARBY_SUGGESTIONS_MAX_COUNT);
+}
+
+function extractGoogleNearbySuggestions({
+  geocodeResults = [],
+  nearbyResults = [],
+  lat,
+  lng,
+  city = '',
+  state = '',
+  sublocalities = [],
+} = {}) {
+  const candidates = [];
+
+  const pushCandidate = ({ name, subtitle, pLat, pLng, types }) => {
+    const cleanName = stripPlusCodesAndCoords(name);
+    if (!cleanName || /^\d+$/.test(cleanName)) return;
+    if (!isUsableGooglePoi(cleanName, city, state, sublocalities)) return;
+
+    const typeList = Array.isArray(types) ? types : [];
+    if (typeList.length > 0 && typeList.every((t) => GENERIC_GOOGLE_PLACE_TYPES.has(t))) {
+      return;
+    }
+
+    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return;
+    const distMeters = haversineDistanceKm(lat, lng, pLat, pLng) * 1000;
+    const category = inferGooglePlaceCategory(typeList, cleanName);
+    const maxDist =
+      category === 'worship'
+        ? PLACE_OF_WORSHIP_MAX_DISTANCE_M
+        : NEARBY_SUGGESTIONS_MAX_DISTANCE_M;
+    if (distMeters > maxDist) return;
+
+    let cleanSub = cleanFormattedAddressTokens(subtitle || '', { city, state });
+    if (cleanSub) {
+      const subParts = cleanSub
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== cleanName.toLowerCase());
+      cleanSub = subParts.join(', ');
+    }
+    if (!cleanSub) {
+      cleanSub = dedupeParts([sublocalities[0], city]).join(', ');
+    }
+
+    candidates.push({
+      name: cleanName.slice(0, 120),
+      subtitle: cleanSub.slice(0, 120),
+      lat: pLat,
+      lng: pLng,
+      distanceM: Math.max(0, Math.round(distMeters)),
+      category,
+    });
+  };
+
+  if (Array.isArray(nearbyResults)) {
+    for (const place of nearbyResults) {
+      if (!place || !place.name || isPlusCode(place.name)) continue;
+      pushCandidate({
+        name: place.name,
+        subtitle: place.vicinity || place.formatted_address || '',
+        pLat: Number(place.geometry?.location?.lat),
+        pLng: Number(place.geometry?.location?.lng),
+        types: place.types,
+      });
+    }
+  }
+
+  if (Array.isArray(geocodeResults)) {
+    for (const res of geocodeResults) {
+      if (!res || !Array.isArray(res.address_components)) continue;
+      if (Array.isArray(res.types) && res.types.length === 1 && res.types[0] === 'plus_code') continue;
+      const poiName = findGoogleComponent(res.address_components, [
+        'premise',
+        'point_of_interest',
+        'establishment',
+      ]);
+      if (!poiName) continue;
+      pushCandidate({
+        name: poiName,
+        subtitle: res.formatted_address || '',
+        pLat: Number(res.geometry?.location?.lat),
+        pLng: Number(res.geometry?.location?.lng),
+        types: res.types,
+      });
+    }
+  }
+
+  const deduped = mergeNearbySuggestionsList(candidates);
+  deduped.sort((a, b) => {
+    const diff = a.distanceM - b.distanceM;
+    if (diff !== 0) return diff;
+    if ((a.category === 'worship') !== (b.category === 'worship')) {
+      return a.category === 'worship' ? 1 : -1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+  return deduped.slice(0, NEARBY_SUGGESTIONS_MAX_COUNT);
+}
+
+function findClosestGoogleSpecificPoi(results, lat, lng, maxDistMeters = GEOCODE_SPECIFIC_POI_MAX_DISTANCE_M) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const { city, state, sublocalities } = extractGoogleGeoContext(results);
+
+  let closestMatch = null;
+  for (const r of results) {
+    if (!r || typeof r !== 'object' || !Array.isArray(r.address_components)) continue;
+    if (Array.isArray(r.types) && r.types.length === 1 && r.types[0] === 'plus_code') continue;
+    const poiName = findGoogleComponent(r.address_components, [
+      'premise',
+      'point_of_interest',
+      'establishment',
+    ]);
+    if (!poiName || /^\d+$/.test(poiName)) continue;
+    if (!isUsableGooglePoi(poiName, city, state, sublocalities)) continue;
+
+    const rLat = Number(r.geometry?.location?.lat);
+    const rLng = Number(r.geometry?.location?.lng);
+    if (!Number.isFinite(rLat) || !Number.isFinite(rLng)) continue;
+    const distMeters = haversineDistanceKm(lat, lng, rLat, rLng) * 1000;
+    if (distMeters > maxDistMeters) continue;
+
+    if (!closestMatch || distMeters < closestMatch.distMeters) {
+      closestMatch = { name: poiName, result: r, distMeters };
+    }
+  }
+  return closestMatch;
+}
+
+function selectClosestNearbyGooglePlace(places, lat, lng, { city = '', state = '', sublocalities = [] } = {}) {
+  if (!Array.isArray(places) || places.length === 0) return null;
+  const eligible = [];
+
+  for (const place of places) {
+    if (!place || !place.name || isPlusCode(place.name)) continue;
+    const cleanName = stripPlusCodesAndCoords(place.name);
+    if (!isUsableGooglePoi(cleanName, city, state, sublocalities)) continue;
+
+    const types = Array.isArray(place.types) ? place.types : [];
+    if (types.length > 0 && types.every((t) => GENERIC_GOOGLE_PLACE_TYPES.has(t))) {
+      continue;
+    }
+
+    const pLat = Number(place.geometry?.location?.lat);
+    const pLng = Number(place.geometry?.location?.lng);
+    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) continue;
+    const distMeters = haversineDistanceKm(lat, lng, pLat, pLng) * 1000;
+
+    const isWorship =
+      types.some((t) =>
+        ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue'].includes(t)
+      ) || PLACE_OF_WORSHIP_NAME_REGEX.test(cleanName);
+    const maxAllowedMeters = isWorship
+      ? PLACE_OF_WORSHIP_MAX_DISTANCE_M
+      : NEARBY_PLACE_MAX_DISTANCE_M;
+
+    if (distMeters > maxAllowedMeters) continue;
+
+    eligible.push({ place, distMeters, isWorship });
+  }
+
+  eligible.sort((a, b) => {
+    const diff = a.distMeters - b.distMeters;
+    if (Math.abs(diff) > 1e-6) return diff;
+    if (a.isWorship !== b.isWorship) return a.isWorship ? 1 : -1;
+    return 0;
+  });
+
+  return eligible[0]?.place || null;
 }
 
 /**
@@ -1384,8 +1793,8 @@ exports.reverseGeocode = async (req, res, next) => {
 
     const { lat, lng } = coords;
     const googleApiKey = String(process.env.GOOGLE_MAPS_API_KEY || '').trim();
-    // Round to 4 decimal places (~11m) so nearby repeated pin checks hit cache cleanly
-    const cacheKey = `rev:${googleApiKey ? 'g' : 'o'}:${lat.toFixed(4)},${lng.toFixed(4)}`;
+    // Round to 5 decimal places (~1.1m) so adjacent shops/buildings resolve accurately
+    const cacheKey = `rev:${googleApiKey ? 'g' : 'o'}:${lat.toFixed(5)},${lng.toFixed(5)}`;
     const cached = getCachedLocation(cacheKey);
     if (cached) {
       return res.status(200).json({ success: true, ...cached });
@@ -1409,44 +1818,29 @@ exports.reverseGeocode = async (req, res, next) => {
           `&key=${encodeURIComponent(googleApiKey)}&language=en`;
         const gData = await fetchJsonWithTimeout(googleUrl, { timeoutMs: REVERSE_PROVIDER_TIMEOUT_MS });
         if (gData?.status === 'OK' && Array.isArray(gData.results) && gData.results.length > 0) {
+          const { city, state, sublocalities } = extractGoogleGeoContext(gData.results);
+          const closestGooglePoi = findClosestGoogleSpecificPoi(
+            gData.results,
+            lat,
+            lng,
+            GEOCODE_SPECIFIC_POI_MAX_DISTANCE_M
+          );
           let nearbyPlace = null;
-          if (!hasGoogleBuildingOrPoiResult(gData.results)) {
+          let nearbyRawResults = [];
+          if (!closestGooglePoi) {
             try {
               const nearbyUrl =
                 `https://maps.googleapis.com/maps/api/place/nearbysearch/json` +
                 `?location=${encodeURIComponent(lat)},${encodeURIComponent(lng)}` +
-                `&radius=35&language=en&key=${encodeURIComponent(googleApiKey)}`;
-              const pData = await fetchJsonWithTimeout(nearbyUrl, { timeoutMs: 1800 });
+                `&radius=${NEARBY_PLACE_SEARCH_RADIUS_M}&language=en&key=${encodeURIComponent(googleApiKey)}`;
+              const pData = await fetchJsonWithTimeout(nearbyUrl, { timeoutMs: 2000 });
               if (pData?.status === 'OK' && Array.isArray(pData.results)) {
-                const eligiblePlaces = pData.results.filter((place) => {
-                  if (!place || !place.name || isPlusCode(place.name)) return false;
-                  const types = Array.isArray(place.types) ? place.types : [];
-                  if (types.every((t) =>
-                    ['locality', 'political', 'administrative_area_level_1', 'administrative_area_level_2', 'country'].includes(t)
-                  )) {
-                    return false;
-                  }
-                  const isWorship =
-                    types.some((t) =>
-                      ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue'].includes(t)
-                    ) || PLACE_OF_WORSHIP_NAME_REGEX.test(place.name);
-                  if (isWorship) {
-                    const pLat = Number(place.geometry?.location?.lat);
-                    const pLng = Number(place.geometry?.location?.lng);
-                    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return false;
-                    return haversineDistanceKm(lat, lng, pLat, pLng) * 1000 <= PLACE_OF_WORSHIP_MAX_DISTANCE_M;
-                  }
-                  return true;
+                nearbyRawResults = pData.results;
+                nearbyPlace = selectClosestNearbyGooglePlace(pData.results, lat, lng, {
+                  city,
+                  state,
+                  sublocalities,
                 });
-                nearbyPlace =
-                  eligiblePlaces.find((place) => {
-                    const types = Array.isArray(place.types) ? place.types : [];
-                    return !types.some((t) =>
-                      ['place_of_worship', 'hindu_temple', 'mosque', 'church', 'synagogue'].includes(t)
-                    ) && !PLACE_OF_WORSHIP_NAME_REGEX.test(place.name);
-                  }) ||
-                  eligiblePlaces[0] ||
-                  null;
               } else if (pData?.status && pData.status !== 'ZERO_RESULTS') {
                 console.warn(
                   '[LocationReverse] Google Places Nearby Search non-OK status:',
@@ -1461,7 +1855,21 @@ exports.reverseGeocode = async (req, res, next) => {
               );
             }
           }
-          resolved = normalizeGoogleReverseResult(gData.results, lat, lng, { nearbyPlace });
+          const nearbySuggestions = extractGoogleNearbySuggestions({
+            geocodeResults: gData.results,
+            nearbyResults: nearbyRawResults,
+            lat,
+            lng,
+            city,
+            state,
+            sublocalities,
+          });
+          resolved = normalizeGoogleReverseResult(gData.results, lat, lng, {
+            closestGooglePoiName: closestGooglePoi ? closestGooglePoi.name : '',
+            nearbyPlace,
+            preferNearbyPlace: Boolean(!closestGooglePoi && nearbyPlace),
+            nearbySuggestions,
+          });
         } else {
           console.warn(
             '[LocationReverse] Google Geocoding non-OK status:',
@@ -1490,6 +1898,9 @@ exports.reverseGeocode = async (req, res, next) => {
     }
 
     resolved = await enrichResolvedLocationFromPincode(resolved);
+    if (!Array.isArray(resolved.nearbySuggestions)) {
+      resolved.nearbySuggestions = [];
+    }
 
     setCachedLocation(cacheKey, resolved);
     return res.status(200).json({ success: true, ...resolved });
@@ -1574,23 +1985,54 @@ function scoreSearchItemRichness(item) {
   return score;
 }
 
-function mergeAndRankSearchResults(candidates, biasCoords, limit = 8) {
+function mergeAndRankSearchResults(candidates, biasCoords, limit = 8, { hasExplicitBias = false } = {}) {
   const merged = [];
 
   for (const raw of candidates) {
     if (!raw || !Number.isFinite(raw.lat) || !Number.isFinite(raw.lng)) continue;
     const distKm = haversineDistanceKm(biasCoords.lat, biasCoords.lng, raw.lat, raw.lng);
+    const pincode = String(
+      raw.pincode || extractIndianPincode(raw.displayName, raw.secondaryText) || ''
+    ).trim();
+    const city = stripPlusCodesAndCoords(raw.city || '');
+    const state = stripPlusCodesAndCoords(raw.state || '');
+    const cleanTitle = stripPlusCodesAndCoords(raw.title || raw.primaryText || '');
+    const rawSubtitle = stripPlusCodesAndCoords(raw.subtitle || raw.secondaryText || '');
+    let cleanSubtitle = cleanFormattedAddressTokens(rawSubtitle, { city, state, pincode });
+    if (cleanSubtitle && cleanTitle) {
+      const subSegments = cleanSubtitle
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== cleanTitle.toLowerCase());
+      cleanSubtitle = subSegments.join(', ') || cleanSubtitle;
+    }
+    const cleanDisplay =
+      cleanFormattedAddressTokens(raw.displayName || [cleanTitle, cleanSubtitle].filter(Boolean).join(', '), {
+        city,
+        state,
+        pincode,
+      }) || cleanTitle;
+
     const candidate = {
-      displayName: raw.displayName,
-      primaryText: raw.primaryText,
-      secondaryText: raw.secondaryText,
+      title: cleanTitle || cleanDisplay,
+      subtitle: cleanSubtitle || cleanDisplay,
+      displayName: cleanDisplay,
+      primaryText: cleanTitle || cleanDisplay,
+      secondaryText: cleanSubtitle || cleanDisplay,
       lat: raw.lat,
       lng: raw.lng,
-      pincode: raw.pincode || '',
-      city: raw.city || '',
-      state: raw.state || '',
+      pincode,
+      city,
+      state,
       _distKm: distKm,
-      _richness: scoreSearchItemRichness(raw),
+      _richness: scoreSearchItemRichness({
+        ...raw,
+        pincode,
+        city,
+        state,
+        primaryText: cleanTitle,
+        secondaryText: cleanSubtitle,
+      }),
     };
 
     const normPrimary = String(candidate.primaryText || '').trim().toLowerCase();
@@ -1614,12 +2056,15 @@ function mergeAndRankSearchResults(candidates, biasCoords, limit = 8) {
       const keepNew = candidate._richness > existing._richness;
       const primary = keepNew ? candidate : existing;
       const secondary = keepNew ? existing : candidate;
+      const mergedSubtitle = primary.subtitle || secondary.subtitle;
       merged[existingIdx] = {
         ...primary,
+        title: primary.title || secondary.title,
+        subtitle: mergedSubtitle,
         pincode: primary.pincode || secondary.pincode,
         city: primary.city || secondary.city,
         state: primary.state || secondary.state,
-        secondaryText: primary.secondaryText || secondary.secondaryText,
+        secondaryText: mergedSubtitle,
         displayName: primary.displayName || secondary.displayName,
         _distKm: Math.min(existing._distKm, candidate._distKm),
         _richness: Math.max(existing._richness, candidate._richness),
@@ -1627,9 +2072,10 @@ function mergeAndRankSearchResults(candidates, biasCoords, limit = 8) {
     }
   }
 
+  const distTieToleranceKm = hasExplicitBias ? 0.25 : 0.5;
   merged.sort((a, b) => {
     const distDiff = a._distKm - b._distKm;
-    if (Math.abs(distDiff) > 0.5) return distDiff;
+    if (Math.abs(distDiff) > distTieToleranceKm) return distDiff;
     if (b._richness !== a._richness) return b._richness - a._richness;
     return distDiff;
   });
@@ -1710,8 +2156,8 @@ exports.searchLocations = async (req, res, next) => {
       });
     }
 
-    const biasCoords =
-      parseLatLng(req.query?.lat, req.query?.lng ?? req.query?.lon) || DEFAULT_SEARCH_BIAS;
+    const explicitBiasCoords = parseLatLng(req.query?.lat, req.query?.lng ?? req.query?.lon);
+    const biasCoords = explicitBiasCoords || DEFAULT_SEARCH_BIAS;
     const googleApiKey = String(process.env.GOOGLE_MAPS_API_KEY || '').trim();
 
     const cacheKey = `search:${googleApiKey ? 'g' : 'o'}:${query.toLowerCase()}@${biasCoords.lat.toFixed(2)},${biasCoords.lng.toFixed(2)}`;
@@ -1810,7 +2256,9 @@ exports.searchLocations = async (req, res, next) => {
       }
     }
 
-    const results = mergeAndRankSearchResults(candidates, biasCoords, 8);
+    const results = mergeAndRankSearchResults(candidates, biasCoords, 8, {
+      hasExplicitBias: Boolean(explicitBiasCoords),
+    });
     setCachedLocation(cacheKey, results);
     return res.status(200).json({ success: true, results });
   } catch (error) {
@@ -1880,4 +2328,9 @@ exports._testHelpers = {
   haversineDistanceKm,
   enrichResolvedLocationFromPincode,
   raceReverseGeocodeProviders,
+  findClosestGoogleSpecificPoi,
+  selectClosestNearbyGooglePlace,
+  extractGoogleNearbySuggestions,
+  cleanFormattedAddressTokens,
+  inferGooglePlaceCategory,
 };

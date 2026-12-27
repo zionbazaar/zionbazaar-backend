@@ -79,6 +79,7 @@ async function sendOrderConfirmationEmail(order, user) {
         <div style="text-align: right; margin-top: 20px;">
           <p><strong>Subtotal:</strong> ₹${Number(order.itemsPrice).toFixed(2)}</p>
           <p><strong>Shipping:</strong> ${shippingCharge === 0 ? 'FREE' : `₹${shippingCharge.toFixed(2)}`}</p>
+          ${Number(order.walletDiscount || 0) > 0 ? `<p style="color:#16a34a;"><strong>Cashback Wallet Used:</strong> -₹${Number(order.walletDiscount).toFixed(2)}</p>` : ''}
           <p style="font-size: 18px; color: #0047ab;"><strong>Total: ₹${Number(order.totalPrice).toFixed(2)}</strong></p>
           <p style="font-size: 10px; color: #999;">*Inclusive of all taxes</p>
         </div>

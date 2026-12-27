@@ -4,6 +4,7 @@ const User = require('../models/User');
 const { fulfillOrderWithShiprocket } = require('../utils/shiprocket');
 const { logAdminAction } = require('../utils/auditLogger');
 const responseCache = require('../utils/responseCache');
+const { processReferralFirstOrderDeliveredReward } = require('../utils/referralService');
 
 // @desc    Get all products (admin)
 // @route   GET /api/admin/products
@@ -149,6 +150,13 @@ exports.updateOrderStatus = async (req, res, next) => {
         }
 
         order = await order.save();
+        if (orderStatus === 'Delivered') {
+            try {
+                await processReferralFirstOrderDeliveredReward(order);
+            } catch (refErr) {
+                console.warn('[ReferralDeliveredAdmin] Non-blocking referral reward error:', refErr.message);
+            }
+        }
         if (orderStatus === 'Cancelled' || orderStatus === 'RTO') {
             responseCache.invalidateProductCaches();
         }

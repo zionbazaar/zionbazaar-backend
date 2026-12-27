@@ -156,6 +156,89 @@ const userSchema = new mongoose.Schema(
       type: [addressSchema],
       default: [],
     },
+    referralCode: {
+      type: String,
+      uppercase: true,
+      trim: true,
+      unique: true,
+      sparse: true,
+    },
+    referredBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    referralSignupRewarded: {
+      type: Boolean,
+      default: false,
+    },
+    referralFirstOrderRewarded: {
+      type: Boolean,
+      default: false,
+    },
+    walletBalance: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    walletRedemptionAllowed: {
+      type: Boolean,
+      default: true,
+    },
+    walletFrozenReason: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    walletTransactions: {
+      type: [
+        new mongoose.Schema(
+          {
+            type: {
+              type: String,
+              enum: ['credit', 'debit', 'revoke'],
+              required: true,
+            },
+            amount: {
+              type: Number,
+              required: true,
+              min: 0,
+            },
+            reason: {
+              type: String,
+              default: '',
+              trim: true,
+            },
+            status: {
+              type: String,
+              default: 'completed',
+              trim: true,
+            },
+            relatedUserId: {
+              type: mongoose.Schema.Types.ObjectId,
+              ref: 'User',
+              default: null,
+            },
+            relatedOrderId: {
+              type: mongoose.Schema.Types.ObjectId,
+              ref: 'Order',
+              default: null,
+            },
+            adminAction: {
+              type: Boolean,
+              default: false,
+            },
+            createdAt: {
+              type: Date,
+              default: Date.now,
+            },
+          },
+          { _id: true }
+        ),
+      ],
+      default: [],
+    },
     resetOtpHash: {
       type: String,
       default: null,

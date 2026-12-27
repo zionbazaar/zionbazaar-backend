@@ -38,6 +38,7 @@ const orderSchema = new mongoose.Schema({
   shippingFee: { type: Number, default: 0 },
   codFee: { type: Number, default: 0 },
   taxPrice: { type: Number, required: true, default: 0 },
+  walletDiscount: { type: Number, default: 0, min: 0 },
   totalPrice: { type: Number, required: true, default: 0 },
   orderStatus: { type: String, enum: ['Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'RTO'], default: 'Processing' },
   isPaid: { type: Boolean, default: false },

@@ -14,6 +14,13 @@ const {
   simulateAdminShippingConfig
 } = require('../controllers/shippingController');
 const { updateProductVisibility } = require('../controllers/productController');
+const {
+  getAdminReferralOverview,
+  updateAdminReferralSettings,
+  toggleUserWalletRedemption,
+  revokeUserWalletCashback,
+  adjustUserWalletCashback
+} = require('../controllers/referralController');
 const adminCmsRoutes = require('./adminCms');
 const { protect, authorize } = require('../middleware/auth');
 
@@ -38,5 +45,11 @@ router.post('/orders/:orderId/confirm-and-ship', confirmAndShipOrder);
 router.put('/orders/:id', updateOrderStatus);
 router.put('/orders/:id/track', updateOrderTracking);
 router.get('/users', getUsers);
+
+router.get('/referral/overview', getAdminReferralOverview);
+router.put('/referral/settings', updateAdminReferralSettings);
+router.patch('/referral/users/:userId/toggle-redemption', toggleUserWalletRedemption);
+router.post('/referral/users/:userId/revoke', revokeUserWalletCashback);
+router.post('/referral/users/:userId/adjust', adjustUserWalletCashback);
 
 module.exports = router;

@@ -29,6 +29,8 @@ const blogRoutes = require("./routes/blogs");
 const bannerRoutes = require("./routes/banners");
 const faqRoutes = require("./routes/faqs");
 const locationRoutes = require("./routes/location");
+const referralRoutes = require("./routes/referral");
+const { getSitemapXml } = require("./utils/sitemap");
 
 // Import Error Handler
 const errorHandler = require("./middleware/errorHandler");
@@ -131,6 +133,12 @@ app.use("/api/blogs", blogRoutes);
 app.use("/api/banners", bannerRoutes);
 app.use("/api/faqs", faqRoutes);
 app.use("/api/location", locationRoutes);
+app.use("/api/referral", referralRoutes);
+
+// ---------------------------
+// Dynamic XML Sitemap
+// ---------------------------
+app.get("/sitemap.xml", getSitemapXml);
 
 // ---------------------------
 // Root Route

@@ -26,6 +26,7 @@ const {
 const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
 const { logAdminAction } = require('../utils/auditLogger');
 const responseCache = require('../utils/responseCache');
+const { processReferralFirstOrderDeliveredReward } = require('../utils/referralService');
 
 const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
 
@@ -465,6 +466,13 @@ exports.shiprocketWebhook = async (req, res, next) => {
     }
 
     await order.save();
+    if (order.orderStatus === 'Delivered' || order.isDelivered === true) {
+      try {
+        await processReferralFirstOrderDeliveredReward(order);
+      } catch (refErr) {
+        console.warn('[ReferralDeliveredWebhook] Non-blocking referral reward error:', refErr.message);
+      }
+    }
     if (mapped.orderStatus === 'Cancelled' || mapped.orderStatus === 'RTO') {
       responseCache.invalidateProductCaches();
     }

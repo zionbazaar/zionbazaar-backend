@@ -22,6 +22,11 @@ const {
 } = require('../utils/orderConcurrency');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
+const {
+  prepareWalletRedemption,
+  deductWalletBalanceAtomically,
+  rollbackWalletDeduction
+} = require('../utils/referralService');
 
 // @desc    Create verified Razorpay Order (+ pending DB Order)
 // @route   POST /api/payment/checkout
@@ -39,7 +44,8 @@ exports.checkout = async (req, res, next) => {
       deliveryLat,
       deliveryLng,
       orderNotes,
-      idempotencyKey
+      idempotencyKey,
+      useWalletBalance = false
     } = req.body;
 
     const addressErr = validateShippingAddress(shippingAddress, deliveryPincode);
@@ -125,7 +131,14 @@ exports.checkout = async (req, res, next) => {
         normalizedMethod: 'RAZORPAY',
         requireAdminCodConfirmation: false
       });
-      const totalPrice = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
+      const orderPayableBeforeWallet = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
+      const { walletDiscount, finalPayableAmount } = await prepareWalletRedemption({
+        userId: req.user.id,
+        useWalletBalance: Boolean(useWalletBalance),
+        orderPayableAmount: orderPayableBeforeWallet,
+        paymentMethod: 'RAZORPAY'
+      });
+      const totalPrice = finalPayableAmount;
       const amountInPaise = Math.round(totalPrice * 100);
 
       if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
@@ -146,7 +159,8 @@ exports.checkout = async (req, res, next) => {
           userId: String(req.user.id),
           deliveryMode: selectedOption.mode,
           deliveryType: selectedOption.id,
-          deliveryPincode: pincode
+          deliveryPincode: pincode,
+          walletDiscount: String(walletDiscount)
         }
       });
 
@@ -156,44 +170,67 @@ exports.checkout = async (req, res, next) => {
         throw err;
       }
 
-      const dbOrder = await Order.create({
-        user: req.user.id,
-        orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
-          product,
-          name,
-          quantity,
-          price,
-          image
-        })),
-        shippingAddress: {
-          street: String(shippingAddress.street).trim(),
-          city: String(shippingAddress.city).trim(),
-          state: String(shippingAddress.state).trim(),
-          zipCode: pincode,
-          country: String(shippingAddress.country || 'India').trim() || 'India',
-          phone: normalizedPhone
-        },
-        paymentMethod: 'RAZORPAY',
-        paymentInfo: {
-          razorpay_order_id: rzpOrder.id
-        },
-        itemsPrice,
-        taxPrice: 0,
-        totalPrice,
-        ...shippingFields,
-        deliveryPincode: pincode,
-        deliveryLat:
-          deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
-            ? Number(deliveryLat)
-            : undefined,
-        deliveryLng:
-          deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
-            ? Number(deliveryLng)
-            : undefined,
-        isPaid: false,
-        orderNotes,
-        idempotencyKey: normalizedIdempotencyKey || undefined
-      });
+      const newOrderId = new mongoose.Types.ObjectId();
+      if (walletDiscount > 0) {
+        await deductWalletBalanceAtomically({
+          userId: req.user.id,
+          walletDiscount,
+          orderId: newOrderId
+        });
+      }
+
+      let dbOrder;
+      try {
+        dbOrder = await Order.create({
+          _id: newOrderId,
+          user: req.user.id,
+          orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
+            product,
+            name,
+            quantity,
+            price,
+            image
+          })),
+          shippingAddress: {
+            street: String(shippingAddress.street).trim(),
+            city: String(shippingAddress.city).trim(),
+            state: String(shippingAddress.state).trim(),
+            zipCode: pincode,
+            country: String(shippingAddress.country || 'India').trim() || 'India',
+            phone: normalizedPhone
+          },
+          paymentMethod: 'RAZORPAY',
+          paymentInfo: {
+            razorpay_order_id: rzpOrder.id
+          },
+          itemsPrice,
+          taxPrice: 0,
+          walletDiscount,
+          totalPrice,
+          ...shippingFields,
+          deliveryPincode: pincode,
+          deliveryLat:
+            deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
+              ? Number(deliveryLat)
+              : undefined,
+          deliveryLng:
+            deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
+              ? Number(deliveryLng)
+              : undefined,
+          isPaid: false,
+          orderNotes,
+          idempotencyKey: normalizedIdempotencyKey || undefined
+        });
+      } catch (persistErr) {
+        if (walletDiscount > 0) {
+          await rollbackWalletDeduction({
+            userId: req.user.id,
+            walletDiscount,
+            orderId: newOrderId
+          });
+        }
+        throw persistErr;
+      }
 
       return { type: 'created', dbOrder, rzpOrder, selectedOption };
     });
@@ -213,6 +250,7 @@ exports.checkout = async (req, res, next) => {
         pricing: {
           itemsPrice: existing.itemsPrice,
           shippingCharge: existing.shippingCharge,
+          walletDiscount: Number(existing.walletDiscount || 0),
           totalPrice: existing.totalPrice,
           deliveryMode: existing.deliveryMode,
           deliveryType: existing.deliveryType,
@@ -247,6 +285,7 @@ exports.checkout = async (req, res, next) => {
       pricing: {
         itemsPrice: dbOrder.itemsPrice,
         shippingCharge: dbOrder.shippingCharge,
+        walletDiscount: Number(dbOrder.walletDiscount || 0),
         totalPrice: dbOrder.totalPrice,
         deliveryMode: selectedOption.mode,
         deliveryType: selectedOption.id,

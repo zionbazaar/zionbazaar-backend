@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Order = require('../models/Order');
 const {
   resolveVerifiedItems,
@@ -21,6 +22,11 @@ const {
 } = require('../utils/orderConcurrency');
 const { backfillUserPhoneIfMissing } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
+const {
+  prepareWalletRedemption,
+  deductWalletBalanceAtomically,
+  rollbackWalletDeduction
+} = require('../utils/referralService');
 
 exports.createOrder = async (req, res, next) => {
   try {
@@ -35,7 +41,8 @@ exports.createOrder = async (req, res, next) => {
       deliveryLat,
       deliveryLng,
       orderNotes,
-      idempotencyKey
+      idempotencyKey,
+      useWalletBalance = false
     } = req.body;
 
     const normalizedMethod = normalizeCheckoutMethod(paymentMethod);
@@ -135,47 +142,77 @@ exports.createOrder = async (req, res, next) => {
         normalizedMethod,
         requireAdminCodConfirmation: shippingEngine?.requireAdminCodConfirmation !== false
       });
-      const totalPrice = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
-
-      const order = await Order.create({
-        user: req.user.id,
-        orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
-          product,
-          name,
-          quantity,
-          price,
-          image
-        })),
-        shippingAddress: {
-          street: String(shippingAddress.street).trim(),
-          city: String(shippingAddress.city).trim(),
-          state: String(shippingAddress.state).trim(),
-          zipCode: pincode,
-          country: String(shippingAddress.country || 'India').trim() || 'India',
-          phone: normalizedPhone
-        },
-        paymentMethod: normalizedMethod,
-        paymentInfo: normalizedMethod === 'RAZORPAY' ? paymentInfo : undefined,
-        itemsPrice,
-        taxPrice: 0,
-        totalPrice,
-        ...shippingFields,
-        deliveryPincode: pincode,
-        deliveryLat:
-          deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
-            ? Number(deliveryLat)
-            : undefined,
-        deliveryLng:
-          deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
-            ? Number(deliveryLng)
-            : undefined,
-        isPaid: false,
-        orderNotes,
-        idempotencyKey: normalizedIdempotencyKey || undefined
+      const orderPayableBeforeWallet = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
+      const { walletDiscount, finalPayableAmount } = await prepareWalletRedemption({
+        userId: req.user.id,
+        useWalletBalance: Boolean(useWalletBalance),
+        orderPayableAmount: orderPayableBeforeWallet,
+        paymentMethod: normalizedMethod
       });
+      const totalPrice = finalPayableAmount;
+      const newOrderId = new mongoose.Types.ObjectId();
 
-      if (normalizedMethod === 'COD') {
-        await finalizeInventoryAndCart(verifiedItems, req.user.id);
+      if (walletDiscount > 0) {
+        await deductWalletBalanceAtomically({
+          userId: req.user.id,
+          walletDiscount,
+          orderId: newOrderId
+        });
+      }
+
+      let order;
+      try {
+        order = await Order.create({
+          _id: newOrderId,
+          user: req.user.id,
+          orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
+            product,
+            name,
+            quantity,
+            price,
+            image
+          })),
+          shippingAddress: {
+            street: String(shippingAddress.street).trim(),
+            city: String(shippingAddress.city).trim(),
+            state: String(shippingAddress.state).trim(),
+            zipCode: pincode,
+            country: String(shippingAddress.country || 'India').trim() || 'India',
+            phone: normalizedPhone
+          },
+          paymentMethod: normalizedMethod,
+          paymentInfo: normalizedMethod === 'RAZORPAY' ? paymentInfo : undefined,
+          itemsPrice,
+          taxPrice: 0,
+          walletDiscount,
+          totalPrice,
+          ...shippingFields,
+          deliveryPincode: pincode,
+          deliveryLat:
+            deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
+              ? Number(deliveryLat)
+              : undefined,
+          deliveryLng:
+            deliveryLng !== null && deliveryLng !== undefined && String(deliveryLng).trim() !== '' && Number.isFinite(Number(deliveryLng))
+              ? Number(deliveryLng)
+              : undefined,
+          isPaid: false,
+          orderNotes,
+          idempotencyKey: normalizedIdempotencyKey || undefined
+        });
+
+        if (normalizedMethod === 'COD') {
+          await finalizeInventoryAndCart(verifiedItems, req.user.id);
+        }
+      } catch (persistErr) {
+        if (walletDiscount > 0) {
+          await rollbackWalletDeduction({
+            userId: req.user.id,
+            walletDiscount,
+            orderId: newOrderId
+          });
+        }
+        throw persistErr;
       }
 
       return { type: 'created', order };

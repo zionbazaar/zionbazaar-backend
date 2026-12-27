@@ -13,6 +13,11 @@ const {
   validateAndNormalizeAddress,
   ensureSingleDefaultAddress,
 } = require('../utils/address');
+const {
+  generateUniqueReferralCode,
+  ensureUserReferralCode,
+  linkReferralAndCreditSignupBonus,
+} = require('../utils/referralService');
 
 const BLOCKED_ACCOUNT_MESSAGE = 'Your account has been blocked. Please contact support.';
 
@@ -89,6 +94,11 @@ function sanitizeAuthUser(user) {
     authProvider: user.authProvider || 'local',
     emailVerified: Boolean(user.emailVerified),
     role: user.role || 'user',
+    referralCode: user.referralCode || '',
+    walletBalance: Number(user.walletBalance || 0),
+    walletRedemptionAllowed: user.walletRedemptionAllowed !== false,
+    walletFrozenReason: user.walletFrozenReason || '',
+    hasReferredBy: Boolean(user.referredBy),
     createdAt: user.createdAt || null,
     addresses,
   };
@@ -261,6 +271,7 @@ exports.getAuthConfig = (req, res) => {
 exports.register = async (req, res, next) => {
   try {
     const { name, email, password, phone } = req.body;
+    const rawReferralCode = req.body?.referralCode || req.body?.refCode || req.body?.ref || '';
     const normalizedEmail = normalizeEmail(email);
     const trimmedPhone = String(phone || '').trim();
 
@@ -276,15 +287,34 @@ exports.register = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'User already exists' });
     }
 
+    const referralCode = await generateUniqueReferralCode();
     const user = await User.create({
       name: String(name).trim(),
       email: normalizedEmail,
       password,
       phone: trimmedPhone,
       authProvider: 'local',
+      referralCode,
     });
 
-    res.status(201).json(buildAuthResponse(user));
+    let referralResult = null;
+    if (String(rawReferralCode || '').trim()) {
+      try {
+        referralResult = await linkReferralAndCreditSignupBonus({
+          newUser: user,
+          referralCode: rawReferralCode,
+          strict: false,
+        });
+      } catch (refErr) {
+        console.warn('[ReferralSignup] Non-blocking referral error:', refErr.message);
+      }
+    }
+
+    const payload = buildAuthResponse(user);
+    if (referralResult) {
+      payload.referralApplied = Boolean(referralResult.applied);
+    }
+    res.status(201).json(payload);
   } catch (error) {
     next(error);
   }
@@ -329,6 +359,12 @@ exports.login = async (req, res, next) => {
         code: 'ACCOUNT_BLOCKED',
         message: BLOCKED_ACCOUNT_MESSAGE,
       });
+    }
+
+    if (!user.referralCode) {
+      try {
+        await ensureUserReferralCode(user);
+      } catch (_) {}
     }
 
     res.status(200).json(buildAuthResponse(user));
@@ -571,7 +607,13 @@ exports.googleAuth = async (req, res, next) => {
       user.authProvider = user.password ? 'both' : 'google';
 
       await user.save({ validateBeforeSave: false });
+      if (!user.referralCode) {
+        try {
+          await ensureUserReferralCode(user);
+        } catch (_) {}
+      }
     } else {
+      const referralCode = await generateUniqueReferralCode();
       user = await User.create({
         name: displayName,
         email: normalizedEmail,
@@ -580,7 +622,21 @@ exports.googleAuth = async (req, res, next) => {
         authProvider: 'google',
         emailVerified: true,
         role: 'user',
+        referralCode,
       });
+
+      const rawReferralCode = req.body?.referralCode || req.body?.refCode || req.body?.ref || '';
+      if (String(rawReferralCode || '').trim()) {
+        try {
+          await linkReferralAndCreditSignupBonus({
+            newUser: user,
+            referralCode: rawReferralCode,
+            strict: false,
+          });
+        } catch (refErr) {
+          console.warn('[ReferralGoogleSignup] Non-blocking referral error:', refErr.message);
+        }
+      }
     }
 
     return res.status(200).json(buildAuthResponse(user));
@@ -666,6 +722,12 @@ exports.getMe = async (req, res, next) => {
         success: false,
         message: 'User not found',
       });
+    }
+
+    if (!user.referralCode) {
+      try {
+        user.referralCode = await ensureUserReferralCode(user._id);
+      } catch (_) {}
     }
 
     const sanitizedUser = sanitizeAuthUser(user);

@@ -20,13 +20,18 @@ const {
   validateShippingAddress,
   buildAuthoritativeOrderShippingFields
 } = require('../utils/orderConcurrency');
-const { backfillUserPhoneIfMissing } = require('../utils/phone');
+const { backfillUserPhoneIfMissing, validateIndianMobile } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
 const {
   prepareWalletRedemption,
   deductWalletBalanceAtomically,
   rollbackWalletDeduction
 } = require('../utils/referralService');
+const {
+  buildInitialOrderProMaxFields,
+  sanitizeOrderForCustomer,
+  refundOrderWalletIdempotent
+} = require('../utils/orderAutomation');
 
 // @desc    Create verified Razorpay Order (+ pending DB Order)
 // @route   POST /api/payment/checkout
@@ -40,6 +45,7 @@ exports.checkout = async (req, res, next) => {
       shippingAddress,
       deliveryMode = 'standard',
       selectedDeliveryOptionId = '',
+      selectedCourierId = null,
       deliveryPincode,
       deliveryLat,
       deliveryLng,
@@ -48,7 +54,7 @@ exports.checkout = async (req, res, next) => {
       useWalletBalance = false
     } = req.body;
 
-    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode);
+    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode, req.body?.phone);
     if (addressErr) {
       return res.status(400).json({
         success: false,
@@ -57,7 +63,8 @@ exports.checkout = async (req, res, next) => {
     }
 
     const pincode = String(deliveryPincode || shippingAddress.zipCode).trim();
-    const normalizedPhone = String(shippingAddress.phone || '').trim();
+    const phoneCheck = validateIndianMobile(shippingAddress.phone ?? req.body?.phone);
+    const normalizedPhone = phoneCheck.valid ? phoneCheck.phone : '';
     const normalizedIdempotencyKey =
       typeof idempotencyKey === 'string' && idempotencyKey.trim()
         ? idempotencyKey.trim()
@@ -69,7 +76,12 @@ exports.checkout = async (req, res, next) => {
         user: req.user.id,
         idempotencyKey: normalizedIdempotencyKey
       });
-      return existingByKey ? { type: 'existing', order: existingByKey } : null;
+      if (!existingByKey) return null;
+      // Do not replay a cancelled or failed Razorpay attempt; let customer start a fresh checkout
+      if (existingByKey.orderStatus === 'Cancelled' || existingByKey.paymentStatus === 'failed') {
+        return null;
+      }
+      return { type: 'existing', order: existingByKey };
     };
 
     const outcome = await withUserOrderLock(req.user.id, async () => {
@@ -103,6 +115,43 @@ exports.checkout = async (req, res, next) => {
         return { type: 'duplicate', existingOrderId: recentDuplicate._id };
       }
 
+      // Supersede any abandoned unpaid pending Razorpay attempt so wallet holds are released cleanly on retry
+      const staleUnpaidOrders = await Order.find({
+        user: req.user.id,
+        paymentMethod: 'RAZORPAY',
+        isPaid: false,
+        orderStatus: { $in: ['Processing', 'Pending'] }
+      });
+      for (const stale of staleUnpaidOrders) {
+        const claimedStale = await Order.findOneAndUpdate(
+          {
+            _id: stale._id,
+            user: req.user.id,
+            isPaid: false,
+            orderStatus: { $in: ['Processing', 'Pending'] }
+          },
+          {
+            $set: {
+              orderStatus: 'Cancelled',
+              paymentStatus: 'failed',
+              shippingStatus: 'Payment Cancelled',
+              'paymentInfo.status': 'superseded',
+              'paymentInfo.failureReason': 'Superseded by new checkout attempt',
+              'cancellation.cancelledAt': new Date(),
+              'cancellation.cancelledBy': 'customer',
+              'cancellation.reason': 'Superseded by new checkout attempt'
+            }
+          },
+          { new: true }
+        );
+        if (claimedStale && Number(claimedStale.walletDiscount || 0) > 0) {
+          await refundOrderWalletIdempotent(
+            claimedStale,
+            `Released hold: Cancelled Razorpay attempt #${String(claimedStale._id).slice(-8).toUpperCase()}`
+          );
+        }
+      }
+
       // Re-verify live shipping charge on backend so totals cannot be tampered with
       const quote = await computeShippingQuote({
         deliveryPincode: pincode,
@@ -117,7 +166,8 @@ exports.checkout = async (req, res, next) => {
       });
       const selectedOption = pickVerifiedDeliveryOption(quote, {
         selectedDeliveryOptionId,
-        deliveryMode
+        deliveryMode,
+        selectedCourierId
       });
 
       const postQuoteMatch = await findExistingByIdempotencyKey();
@@ -130,6 +180,12 @@ exports.checkout = async (req, res, next) => {
         quote,
         normalizedMethod: 'RAZORPAY',
         requireAdminCodConfirmation: false
+      });
+      const proMaxFields = await buildInitialOrderProMaxFields({
+        ...shippingFields,
+        paymentMethod: 'RAZORPAY',
+        deliveryPincode: pincode,
+        createdAt: new Date()
       });
       const orderPayableBeforeWallet = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
       const { walletDiscount, finalPayableAmount } = await prepareWalletRedemption({
@@ -184,9 +240,10 @@ exports.checkout = async (req, res, next) => {
         dbOrder = await Order.create({
           _id: newOrderId,
           user: req.user.id,
-          orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
+          orderItems: verifiedItems.map(({ product, name, sku, quantity, price, image }) => ({
             product,
             name,
+            sku: sku || '',
             quantity,
             price,
             image
@@ -208,6 +265,7 @@ exports.checkout = async (req, res, next) => {
           walletDiscount,
           totalPrice,
           ...shippingFields,
+          ...proMaxFields,
           deliveryPincode: pincode,
           deliveryLat:
             deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
@@ -288,8 +346,11 @@ exports.checkout = async (req, res, next) => {
         walletDiscount: Number(dbOrder.walletDiscount || 0),
         totalPrice: dbOrder.totalPrice,
         deliveryMode: selectedOption.mode,
+        shippingType: dbOrder.shippingType,
         deliveryType: selectedOption.id,
+        selectedCourierId: dbOrder.selectedCourierId ?? null,
         courierName: selectedOption.courierName,
+        quotedShiprocketRate: dbOrder.quotedShiprocketRate ?? dbOrder.shippingCharge,
         estimatedDelivery: selectedOption.eta || selectedOption.estimatedDelivery
       }
     });
@@ -389,6 +450,15 @@ exports.paymentVerification = async (req, res, next) => {
           paidAt: new Date(),
           orderStatus: 'Confirmed',
           shippingStatus: 'Sync Pending'
+        },
+        $push: {
+          statusHistory: {
+            status: 'Confirmed',
+            label: 'Order Confirmed',
+            note: 'Online payment verified successfully.',
+            timestamp: new Date(),
+            updatedBy: 'system'
+          }
         }
       },
       { new: true }
@@ -401,7 +471,7 @@ exports.paymentVerification = async (req, res, next) => {
         message: 'Payment already verified',
         orderId: latest._id,
         paymentId: latest.paymentInfo?.razorpay_payment_id || razorpay_payment_id,
-        order: latest
+        order: sanitizeOrderForCustomer(latest)
       });
     }
 
@@ -423,7 +493,7 @@ exports.paymentVerification = async (req, res, next) => {
       message: 'Payment successful',
       orderId: syncedOrder._id,
       paymentId: razorpay_payment_id,
-      order: syncedOrder
+      order: sanitizeOrderForCustomer(syncedOrder)
     });
   } catch (error) {
     next(error);
@@ -675,6 +745,15 @@ exports.razorpayWebhook = async (req, res) => {
             paidAt: new Date(),
             orderStatus: 'Confirmed',
             shippingStatus: 'Sync Pending'
+          },
+          $push: {
+            statusHistory: {
+              status: 'Confirmed',
+              label: 'Order Confirmed',
+              note: `Payment confirmed (${eventName}).`,
+              timestamp: new Date(),
+              updatedBy: 'system'
+            }
           }
         },
         { new: true }
@@ -773,5 +852,76 @@ exports.razorpayWebhook = async (req, res) => {
       success: false,
       message: 'Failed to process Razorpay webhook'
     });
+  }
+};
+
+// @desc    Cancel an unpaid Razorpay checkout attempt cleanly on modal dismiss/fail
+// @route   POST /api/payment/cancel-attempt
+// @access  Private
+exports.cancelPaymentAttempt = async (req, res, next) => {
+  try {
+    const { orderId, reason = 'Payment cancelled by customer' } = req.body || {};
+    if (!orderId || !mongoose.Types.ObjectId.isValid(String(orderId))) {
+      return res.status(200).json({ success: true, cancelled: false });
+    }
+
+    const cleanReason = String(reason || 'Payment cancelled by customer').trim().slice(0, 300);
+    const now = new Date();
+    const cancelledOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        user: req.user.id,
+        paymentMethod: 'RAZORPAY',
+        isPaid: false,
+        orderStatus: { $ne: 'Cancelled' }
+      },
+      {
+        $set: {
+          orderStatus: 'Cancelled',
+          paymentStatus: 'failed',
+          shippingStatus: 'Payment Cancelled',
+          'paymentInfo.status': 'cancelled',
+          'paymentInfo.failureReason': cleanReason,
+          'cancellation.cancelledAt': now,
+          'cancellation.cancelledBy': 'customer',
+          'cancellation.reason': cleanReason
+        },
+        $push: {
+          statusHistory: {
+            status: 'Cancelled',
+            label: 'Payment Cancelled',
+            note: cleanReason,
+            timestamp: now,
+            updatedBy: 'customer'
+          }
+        }
+      },
+      { new: true }
+    );
+
+    if (!cancelledOrder) {
+      return res.status(200).json({ success: true, cancelled: false });
+    }
+
+    let walletRefunded = false;
+    let walletRefundAmount = 0;
+    if (Number(cancelledOrder.walletDiscount || 0) > 0) {
+      const shortId = String(cancelledOrder._id).slice(-8).toUpperCase();
+      const refundRes = await refundOrderWalletIdempotent(
+        cancelledOrder,
+        `Released hold: Cancelled Razorpay attempt #${shortId}`
+      );
+      walletRefunded = Boolean(refundRes.refunded);
+      walletRefundAmount = Number(refundRes.amount || 0);
+    }
+
+    return res.status(200).json({
+      success: true,
+      cancelled: true,
+      walletRefunded,
+      walletRefundAmount
+    });
+  } catch (error) {
+    next(error);
   }
 };

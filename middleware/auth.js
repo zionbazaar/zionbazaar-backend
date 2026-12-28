@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 
 // Protect routes (JWT authentication)
@@ -16,10 +17,17 @@ exports.protect = async (req, res, next) => {
     }
     try {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      if (!decoded?.id || !mongoose.Types.ObjectId.isValid(decoded.id)) {
+        return res.status(401).json({
+          success: false,
+          message: 'Token is invalid or expired'
+        });
+      }
       req.user = await User.findById(decoded.id);
       if (!req.user) {
         return res.status(401).json({
           success: false,
+          code: 'USER_NOT_FOUND',
           message: 'User no longer exists'
         });
       }
@@ -52,8 +60,12 @@ exports.optionalProtect = async (req, res, next) => {
     if (token) {
       try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const user = await User.findById(decoded.id);
-        req.user = user && !user.isBlocked ? user : null;
+        if (decoded?.id && mongoose.Types.ObjectId.isValid(decoded.id)) {
+          const user = await User.findById(decoded.id);
+          req.user = user && !user.isBlocked ? user : null;
+        } else {
+          req.user = null;
+        }
       } catch (_) {
         req.user = null;
       }

@@ -297,7 +297,6 @@ function sanitizeProductSpecFields(payload = {}, existing = null) {
   // Optional top-level product metadata fields preserved and sanitized if provided
   const optionalStringLimits = {
     sku: 80,
-    subCategory: 80,
     netQuantity: 80,
     unit: 40,
     color: 80,
@@ -313,6 +312,13 @@ function sanitizeProductSpecFields(payload = {}, existing = null) {
     if (hasOwn(field)) {
       out[field] = sanitizeSpecText(payload[field], maxLen);
     }
+  }
+  if (hasOwn('subCategory')) {
+    out.subCategory = sanitizeSpecText(payload.subCategory, 80);
+  } else if (hasOwn('shelfGroup')) {
+    out.subCategory = sanitizeSpecText(payload.shelfGroup, 80);
+  } else if (!isUpdate) {
+    out.subCategory = '';
   }
   if (hasOwn('codAvailable')) {
     out.codAvailable = parseBool(payload.codAvailable, true);

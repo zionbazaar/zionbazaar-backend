@@ -9,6 +9,8 @@ const AdminAuditLog = require('../models/AdminAuditLog');
 const Product = require('../models/Product');
 const User = require('../models/User');
 const Order = require('../models/Order');
+const Cart = require('../models/Cart');
+const Wishlist = require('../models/Wishlist');
 const Settings = require('../models/Settings');
 const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
 const {
@@ -61,6 +63,23 @@ function parseBooleanInput(raw, fallback) {
   if (raw === 'true') return true;
   if (raw === 'false') return false;
   return fallback;
+}
+
+function parseDeleteOrdersFlag(req) {
+  const hasBodyFlag =
+    req.body &&
+    typeof req.body === 'object' &&
+    Object.prototype.hasOwnProperty.call(req.body, 'deleteOrders') &&
+    req.body.deleteOrders !== undefined;
+  const raw = hasBodyFlag ? req.body.deleteOrders : req.query?.deleteOrders;
+  if (raw === undefined || raw === null || raw === '') return true;
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 0) return false;
+  if (raw === 1) return true;
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0') return false;
+  if (normalized === 'true' || normalized === '1') return true;
+  return true;
 }
 
 function generateUniqueKey(rawKey, label, existingItems = []) {
@@ -1229,6 +1248,153 @@ exports.toggleCustomerBlock = async (req, res, next) => {
       success: true,
       message: nextBlocked ? 'Customer account restricted' : 'Customer account unblocked',
       customer: safeCustomer
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Permanently delete a customer account and clean up related history
+// @route   DELETE /api/admin/cms/customers/:id
+// @route   DELETE /api/admin/users/:userId
+// @access  Private/Admin
+exports.deleteCustomer = async (req, res, next) => {
+  try {
+    const targetId = String(req.params.userId || req.params.id || '').trim();
+    if (!mongoose.Types.ObjectId.isValid(targetId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid customer ID'
+      });
+    }
+
+    const targetUser = await User.findById(targetId)
+      .select('_id name email phone role isBlocked +avatarPublicId')
+      .lean();
+
+    if (!targetUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'Customer not found'
+      });
+    }
+
+    const actorId = String(req.user?._id || req.user?.id || '');
+    if (actorId && String(targetUser._id) === actorId) {
+      return res.status(403).json({
+        success: false,
+        message: 'You cannot delete your own account'
+      });
+    }
+
+    if (String(targetUser.role || '').trim().toLowerCase() === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Admin accounts are protected and cannot be deleted'
+      });
+    }
+
+    const shouldDeleteOrders = parseDeleteOrdersFlag(req);
+
+    // Delete the User record first with a non-admin guard to block concurrent double-deletes and ghost sessions
+    const userDelRes = await User.deleteOne({
+      _id: targetUser._id,
+      role: { $nin: ['admin', 'ADMIN'] }
+    });
+    const deletedUserCount = Number(userDelRes?.deletedCount || 0);
+    if (deletedUserCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Customer not found'
+      });
+    }
+
+    const [
+      cartDelRes,
+      wishlistDelRes,
+      referralClearRes,
+      walletRefClearRes,
+      productsWithReviews,
+      orderDelRes
+    ] = await Promise.all([
+      Cart.deleteMany({ user: targetUser._id }),
+      Wishlist.deleteMany({ user: targetUser._id }),
+      User.updateMany(
+        { referredBy: targetUser._id },
+        { $set: { referredBy: null } }
+      ),
+      User.updateMany(
+        { 'walletTransactions.relatedUserId': targetUser._id },
+        { $set: { 'walletTransactions.$[tx].relatedUserId': null } },
+        { arrayFilters: [{ 'tx.relatedUserId': targetUser._id }] }
+      ),
+      Product.find({ 'reviews.user': targetUser._id }),
+      shouldDeleteOrders
+        ? Order.deleteMany({ user: targetUser._id })
+        : Promise.resolve({ deletedCount: 0 })
+    ]);
+
+    let deletedReviewsCount = 0;
+    for (const product of productsWithReviews || []) {
+      const prevLen = Array.isArray(product.reviews) ? product.reviews.length : 0;
+      product.reviews = (product.reviews || []).filter(
+        (rev) => !rev?.user || String(rev.user) !== String(targetUser._id)
+      );
+      const removedHere = prevLen - product.reviews.length;
+      if (removedHere > 0) {
+        deletedReviewsCount += removedHere;
+        recalculateProductRatings(product);
+        await product.save();
+      }
+    }
+
+    if (deletedReviewsCount > 0) {
+      responseCache.invalidateProductCaches();
+    }
+
+    const hasCloudinaryConfig = Boolean(
+      process.env.CLOUDINARY_CLOUD_NAME &&
+      process.env.CLOUDINARY_API_KEY &&
+      process.env.CLOUDINARY_API_SECRET
+    );
+    if (hasCloudinaryConfig && isSafeCloudinaryPublicId(targetUser.avatarPublicId)) {
+      cloudinary.uploader
+        .destroy(targetUser.avatarPublicId, { resource_type: 'image' })
+        .catch((cloudErr) => {
+          console.warn('[DeleteCustomer] Cloudinary avatar cleanup warning:', cloudErr.message);
+        });
+    }
+
+    const deletedOrdersCount = Number(orderDelRes?.deletedCount || 0);
+    const deletedCartsCount = Number(cartDelRes?.deletedCount || 0);
+    const deletedWishlistsCount = Number(wishlistDelRes?.deletedCount || 0);
+    const clearedReferralLinksCount = Number(
+      referralClearRes?.modifiedCount ?? referralClearRes?.nModified ?? 0
+    );
+    const clearedWalletRefsCount = Number(
+      walletRefClearRes?.modifiedCount ?? walletRefClearRes?.nModified ?? 0
+    );
+
+    await logAdminAction(req, {
+      action: 'delete_customer',
+      module: 'customers',
+      targetKey: String(targetUser._id),
+      summary: `Permanently deleted customer ${targetUser.email} (ordersDeleted=${deletedOrdersCount}, deleteOrders=${shouldDeleteOrders})`
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Customer permanently deleted',
+      deleteOrders: shouldDeleteOrders,
+      deletedCounts: {
+        user: deletedUserCount,
+        orders: deletedOrdersCount,
+        carts: deletedCartsCount,
+        wishlists: deletedWishlistsCount,
+        reviews: deletedReviewsCount,
+        referredByCleared: clearedReferralLinksCount,
+        walletRefsCleared: clearedWalletRefsCount
+      }
     });
   } catch (error) {
     next(error);

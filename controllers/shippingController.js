@@ -4,6 +4,9 @@ const Order = require('../models/Order');
 const Settings = require('../models/Settings');
 const {
   getShiprocketConfig,
+  resolvePickupCoordinates,
+  invalidatePickupCoordsCache,
+  getHyperlocalServiceability,
   fulfillOrderWithShiprocket,
   mapShiprocketWebhookStatus
 } = require('../utils/shiprocket');
@@ -27,6 +30,11 @@ const { withSiteConfigDefaults } = require('../utils/cmsDefaults');
 const { logAdminAction } = require('../utils/auditLogger');
 const responseCache = require('../utils/responseCache');
 const { processReferralFirstOrderDeliveredReward } = require('../utils/referralService');
+const {
+  appendStatusHistory,
+  computeExpectedDeliveryText,
+  getStatusLabel
+} = require('../utils/orderAutomation');
 
 const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
 
@@ -150,10 +158,37 @@ exports.getAdminShippingConfig = async (req, res, next) => {
     res.set('Cache-Control', 'private, no-store');
     const siteConfigDoc = await ensureSiteConfigSeeded();
     const config = getEffectiveShippingConfig(siteConfigDoc);
+    const srConfig = getShiprocketConfig();
+    let effectivePickup = {
+      lat: config.pickupLat ?? srConfig.pickupLat ?? null,
+      lng: config.pickupLng ?? srConfig.pickupLng ?? null,
+      source: config.pickupLat != null && config.pickupLng != null ? 'admin' : (srConfig.pickupLat != null && srConfig.pickupLng != null ? 'env' : 'none'),
+      pickupPincode: srConfig.pickupPincode || '',
+      pickupLocation: srConfig.pickupLocation || 'Primary'
+    };
+    if (effectivePickup.source === 'none') {
+      try {
+        const resolved = await resolvePickupCoordinates({
+          pickupLatOverride: config.pickupLat,
+          pickupLngOverride: config.pickupLng,
+          allowApiLookup: true,
+          timeoutMs: 3000
+        });
+        if (resolved && resolved.lat != null && resolved.lng != null) {
+          effectivePickup = {
+            ...effectivePickup,
+            lat: resolved.lat,
+            lng: resolved.lng,
+            source: resolved.source
+          };
+        }
+      } catch (_) {}
+    }
 
     res.status(200).json({
       success: true,
       config,
+      effectivePickup,
       indianStatesAndCities: INDIAN_STATES_AND_CITIES
     });
   } catch (error) {
@@ -190,6 +225,7 @@ exports.updateAdminShippingConfig = async (req, res, next) => {
     await siteConfig.save();
     invalidateVisibilityCache();
     invalidateQuoteCache();
+    invalidatePickupCoordsCache();
     responseCache.invalidateShippingCaches({ includeStorefront: true });
 
     // Sync Settings collection cleanly for fallback endpoints
@@ -280,6 +316,74 @@ exports.simulateAdminShippingConfig = async (req, res, next) => {
   }
 };
 
+// @desc    Test live Shiprocket Quick (Hyperlocal) riders & rates directly from Admin Panel
+// @route   POST /api/admin/shipping-config/test-hyperlocal
+// @access  Private/Admin
+exports.testAdminHyperlocalQuick = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const siteConfig = await ensureSiteConfigSeeded();
+    const effectiveConfig = getEffectiveShippingConfig(siteConfig);
+
+    const dropPincode = String(body.pincode || body.deliveryPincode || '421302').trim();
+    const dropLat = body.dropLat ?? body.lat ?? body.deliveryLat ?? 19.2813;
+    const dropLng = body.dropLng ?? body.lng ?? body.deliveryLng ?? 73.0483;
+    const pickupLatOverride =
+      body.pickupLat !== undefined && body.pickupLat !== null && String(body.pickupLat).trim() !== ''
+        ? Number(body.pickupLat)
+        : effectiveConfig.pickupLat;
+    const pickupLngOverride =
+      body.pickupLng !== undefined && body.pickupLng !== null && String(body.pickupLng).trim() !== ''
+        ? Number(body.pickupLng)
+        : effectiveConfig.pickupLng;
+
+    const weightKg = Number(body.weightKg ?? body.weight ?? 0.5);
+    const isCod = String(body.paymentMethod || 'PREPAID').trim().toUpperCase() === 'COD';
+    const declaredValue = Number(body.subtotal ?? 499);
+
+    const result = await getHyperlocalServiceability({
+      deliveryPincode: dropPincode,
+      deliveryLat: dropLat,
+      deliveryLng: dropLng,
+      pickupLatOverride,
+      pickupLngOverride,
+      weight: Number.isFinite(weightKg) && weightKg > 0 ? weightKg : 0.5,
+      isCod,
+      declaredValue: Number.isFinite(declaredValue) && declaredValue > 0 ? declaredValue : 499,
+      localPincodesOverride: effectiveConfig.localZone?.pincodes,
+      localRadiusKmOverride: effectiveConfig.localZone?.radiusKm,
+      ignoreRadiusCheck: Boolean(body.ignoreRadiusCheck),
+      timeoutMs: 9000
+    });
+
+    res.status(200).json({
+      success: true,
+      testResult: {
+        available: Boolean(result.available),
+        codRestricted: Boolean(result.codRestricted),
+        debugReason: result.debugReason || null,
+        reason: result.reason || null,
+        rawError: result.rawError || null,
+        pickupCoords: result.pickupCoords || null,
+        dropCoords: {
+          lat: Number(dropLat),
+          lng: Number(dropLng),
+          pincode: dropPincode
+        },
+        distanceKm: result.eligibility?.distanceKm ?? null,
+        riders: Array.isArray(result.riders) ? result.riders : [],
+        prepaidRidersPreview: Array.isArray(result.prepaidRidersPreview)
+          ? result.prepaidRidersPreview
+          : [],
+        cheapestPrepaidRate: result.cheapestPrepaidRate ?? null,
+        prepaidCheaperNotice: result.prepaidCheaperNotice ?? null
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // @desc    Retry Shiprocket order creation, AWB assignment & pickup scheduling (Admin)
 // @route   POST /api/shipping/retry/:orderId
 // @access  Private/Admin
@@ -300,13 +404,26 @@ exports.retryShiprocketOrder = async (req, res, next) => {
       });
     }
 
-    const result = await fulfillOrderWithShiprocket(order);
+    let pickupLatOverride = null;
+    let pickupLngOverride = null;
+    try {
+      const complianceState = await getCachedComplianceState();
+      const shippingCfg = getEffectiveShippingConfig(complianceState?.siteConfig);
+      pickupLatOverride = shippingCfg.pickupLat;
+      pickupLngOverride = shippingCfg.pickupLng;
+    } catch (_) {}
+
+    const result = await fulfillOrderWithShiprocket(order, {
+      pickupLatOverride,
+      pickupLngOverride
+    });
 
     res.status(result.success ? 200 : 502).json({
       success: result.success,
       message: result.success
         ? 'Shiprocket shipment synced and pickup scheduled successfully'
         : `Shiprocket retry failed: ${result.error}`,
+      shiprocketError: result.success ? null : result.error,
       order: result.order
     });
   } catch (error) {
@@ -391,6 +508,7 @@ exports.shiprocketWebhook = async (req, res, next) => {
     }
     if (payload.edd) {
       order.estimatedDelivery = String(payload.edd);
+      order.expectedDeliveryText = computeExpectedDeliveryText(order);
     }
 
     const rawStatus =
@@ -414,6 +532,7 @@ exports.shiprocketWebhook = async (req, res, next) => {
     if (mapped.delivered) {
       order.isDelivered = true;
       order.deliveredAt = order.deliveredAt || new Date();
+      order.expectedDeliveryText = computeExpectedDeliveryText(order);
     }
 
     order.shippingSyncStatus = 'SYNCED';
@@ -444,25 +563,42 @@ exports.shiprocketWebhook = async (req, res, next) => {
     if (Array.isArray(payload.scans) && payload.scans.length > 0) {
       for (const scan of payload.scans) {
         const scanStatus = mapShiprocketWebhookStatus(scan.status || scan['sr-status-label'] || rawStatus);
+        const resolvedStatus = scanStatus.shippingStatus || scan.status || rawStatus || 'Update';
+        const resolvedTime = scan.date || scan.timestamp || new Date();
         addHistoryEntry({
-          status: scanStatus.shippingStatus || scan.status || rawStatus || 'Update',
+          status: resolvedStatus,
           activity: scan.activity || scan.status || rawStatus || '',
           location: scan.location || '',
-          timestamp: scan.date || scan.timestamp || new Date()
+          timestamp: resolvedTime
+        });
+        appendStatusHistory(order, {
+          status: scanStatus.orderStatus || resolvedStatus,
+          label: getStatusLabel(scanStatus.shippingStatus || scanStatus.orderStatus || resolvedStatus),
+          note: [scan.activity || scan.status || rawStatus, scan.location].filter(Boolean).join(' — '),
+          updatedBy: 'shiprocket',
+          timestamp: resolvedTime
         });
       }
     } else if (rawStatus) {
       const latest = order.trackingHistory[order.trackingHistory.length - 1];
       const latestStatus = latest?.status || '';
       const targetStatus = mapped.shippingStatus || rawStatus;
+      const eventTime = payload.current_timestamp || new Date();
       if (latestStatus !== targetStatus) {
         addHistoryEntry({
           status: targetStatus,
           activity: rawStatus,
           location: payload.current_location || payload.location || '',
-          timestamp: payload.current_timestamp || new Date()
+          timestamp: eventTime
         });
       }
+      appendStatusHistory(order, {
+        status: mapped.orderStatus || targetStatus,
+        label: getStatusLabel(mapped.shippingStatus || mapped.orderStatus || targetStatus),
+        note: [rawStatus, payload.current_location || payload.location].filter(Boolean).join(' — '),
+        updatedBy: 'shiprocket',
+        timestamp: eventTime
+      });
     }
 
     await order.save();

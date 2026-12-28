@@ -49,6 +49,7 @@ const {
   deleteAdminReview,
   getAdminCustomers,
   toggleCustomerBlock,
+  deleteCustomer,
   getAdminMedia,
   registerMediaAsset,
   deleteMediaAsset,
@@ -115,6 +116,7 @@ router.delete('/reviews/:productId/:id', deleteAdminReview);
 
 router.get('/customers', getAdminCustomers);
 router.patch('/customers/:id/block', toggleCustomerBlock);
+router.delete('/customers/:id', deleteCustomer);
 
 router.get('/media', getAdminMedia);
 router.post('/media', registerMediaAsset);

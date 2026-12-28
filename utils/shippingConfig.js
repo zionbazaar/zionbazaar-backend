@@ -60,15 +60,17 @@ function getDefaultShippingEngineConfig() {
     requireAdminCodConfirmation: true,
     codMaxOrderAmount: 0,
     fallbackStandardFee: 59,
+    pickupLat: null,
+    pickupLng: null,
     localZone: {
       enabled: true,
       name: 'Local Bhiwandi',
-      pincodes: ['421302', '421308'],
+      pincodes: ['421302', '421305', '421308'],
       radiusKm: 15,
       mode: 'shiprocket_live',
       fallbackToSelfWhenQuickOffline: true,
       selfDelivery: {
-        label: 'Local Self-Delivery (Bhiwandi)',
+        label: 'Local Delivery (Bhiwandi)',
         etaText: 'Same-Day / 2-4 hrs',
         charge: 30,
         appliesToCod: true,
@@ -84,7 +86,9 @@ function getDefaultShippingEngineConfig() {
       enableAir: true,
       defaultSelected: 'surface',
       surfaceLabel: 'Standard Delivery (Surface)',
-      airLabel: 'Express Delivery (Air)'
+      airLabel: 'Express Delivery (Air)',
+      surfaceBaseRate: 0,
+      surfaceMaxCap: 0
     },
     prepaidSlabs: {
       slab0To05: {
@@ -107,6 +111,7 @@ function getDefaultShippingEngineConfig() {
       enabled: false,
       threshold: 999,
       applyToSurfaceOnly: true,
+      applyToCod: true,
       showPromoMessage: true,
       promoMessage: 'Order ₹{threshold}+ for FREE Standard Delivery! Add ₹{remaining} more.',
       unlockedMessage: 'FREE Standard Delivery unlocked on your order!'
@@ -195,6 +200,18 @@ function getEffectiveShippingConfig(source) {
   const rawFree = toPlainObject(raw.allIndiaFreeDelivery);
   const rawCod = toPlainObject(raw.codRules);
 
+  const parseOptionalCoord = (val, min, max) => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) && num >= min && num <= max ? num : null;
+  };
+  const parsedPickupLat = parseOptionalCoord(raw.pickupLat, -90, 90);
+  const parsedPickupLng = parseOptionalCoord(raw.pickupLng, -180, 180);
+  const hasValidPickupPair =
+    parsedPickupLat !== null &&
+    parsedPickupLng !== null &&
+    !(parsedPickupLat === 0 && parsedPickupLng === 0);
+
   const merged = {
     minOrderValueEnabled:
       typeof raw.minOrderValueEnabled === 'boolean'
@@ -216,6 +233,8 @@ function getEffectiveShippingConfig(source) {
       Number.isFinite(Number(raw.fallbackStandardFee)) && Number(raw.fallbackStandardFee) >= 0
         ? Number(raw.fallbackStandardFee)
         : defaults.fallbackStandardFee,
+    pickupLat: hasValidPickupPair ? parsedPickupLat : null,
+    pickupLng: hasValidPickupPair ? parsedPickupLng : null,
     localZone: {
       ...defaults.localZone,
       ...rawLocal,
@@ -234,6 +253,10 @@ function getEffectiveShippingConfig(source) {
       selfDelivery: {
         ...defaults.localZone.selfDelivery,
         ...rawSelf,
+        label:
+          rawSelf.label && rawSelf.label !== 'Local Self-Delivery (Bhiwandi)'
+            ? String(rawSelf.label)
+            : defaults.localZone.selfDelivery.label,
         charge:
           Number.isFinite(Number(rawSelf.charge)) && Number(rawSelf.charge) >= 0
             ? Number(rawSelf.charge)
@@ -253,7 +276,15 @@ function getEffectiveShippingConfig(source) {
       ...rawCouriers,
       defaultSelected: VALID_COURIER_DEFAULTS.has(rawCouriers.defaultSelected)
         ? rawCouriers.defaultSelected
-        : defaults.allIndiaCouriers.defaultSelected
+        : defaults.allIndiaCouriers.defaultSelected,
+      surfaceBaseRate:
+        Number.isFinite(Number(rawCouriers.surfaceBaseRate)) && Number(rawCouriers.surfaceBaseRate) >= 0
+          ? Number(rawCouriers.surfaceBaseRate)
+          : defaults.allIndiaCouriers.surfaceBaseRate,
+      surfaceMaxCap:
+        Number.isFinite(Number(rawCouriers.surfaceMaxCap)) && Number(rawCouriers.surfaceMaxCap) >= 0
+          ? Number(rawCouriers.surfaceMaxCap)
+          : defaults.allIndiaCouriers.surfaceMaxCap
     },
     prepaidSlabs: {
       slab0To05: {
@@ -305,6 +336,10 @@ function getEffectiveShippingConfig(source) {
     allIndiaFreeDelivery: {
       ...defaults.allIndiaFreeDelivery,
       ...rawFree,
+      applyToCod:
+        typeof rawFree.applyToCod === 'boolean'
+          ? rawFree.applyToCod
+          : defaults.allIndiaFreeDelivery.applyToCod,
       threshold:
         Number.isFinite(Number(rawFree.threshold)) && Number(rawFree.threshold) >= 0
           ? Number(rawFree.threshold)
@@ -376,6 +411,27 @@ function validateAndNormalizeShippingConfig(input = {}, baseConfig = null) {
   const current = getEffectiveShippingConfig(baseConfig || {});
   const body = toPlainObject(input);
 
+  const parseValidatedCoord = (val, min, max, fieldName) => {
+    if (val === undefined) return undefined;
+    if (val === null || String(val).trim() === '') return null;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < min || num > max) {
+      throw createValidationError(`${fieldName} must be a valid coordinate between ${min} and ${max}`);
+    }
+    return Number(num.toFixed(7));
+  };
+
+  const nextPickupLat = parseValidatedCoord(body.pickupLat, -90, 90, 'pickupLat');
+  const nextPickupLng = parseValidatedCoord(body.pickupLng, -180, 180, 'pickupLng');
+  const resolvedPickupLat = nextPickupLat !== undefined ? nextPickupLat : current.pickupLat;
+  const resolvedPickupLng = nextPickupLng !== undefined ? nextPickupLng : current.pickupLng;
+  if ((resolvedPickupLat === null) !== (resolvedPickupLng === null)) {
+    throw createValidationError('Both pickupLat and pickupLng must be provided together');
+  }
+  if (resolvedPickupLat === 0 && resolvedPickupLng === 0) {
+    throw createValidationError('pickupLat and pickupLng cannot both be 0');
+  }
+
   const next = {
     minOrderValueEnabled: parseBool(body.minOrderValueEnabled, current.minOrderValueEnabled),
     minOrderValue:
@@ -393,7 +449,9 @@ function validateAndNormalizeShippingConfig(input = {}, baseConfig = null) {
     fallbackStandardFee:
       body.fallbackStandardFee !== undefined
         ? assertNonNegativeNumber(body.fallbackStandardFee, 'fallbackStandardFee')
-        : current.fallbackStandardFee
+        : current.fallbackStandardFee,
+    pickupLat: resolvedPickupLat,
+    pickupLng: resolvedPickupLng
   };
 
   // Local Zone
@@ -484,7 +542,15 @@ function validateAndNormalizeShippingConfig(input = {}, baseConfig = null) {
     airLabel:
       acIn.airLabel !== undefined
         ? String(acIn.airLabel || '').trim() || acCur.airLabel
-        : acCur.airLabel
+        : acCur.airLabel,
+    surfaceBaseRate:
+      acIn.surfaceBaseRate !== undefined
+        ? assertNonNegativeNumber(acIn.surfaceBaseRate, 'allIndiaCouriers.surfaceBaseRate')
+        : acCur.surfaceBaseRate,
+    surfaceMaxCap:
+      acIn.surfaceMaxCap !== undefined
+        ? assertNonNegativeNumber(acIn.surfaceMaxCap, 'allIndiaCouriers.surfaceMaxCap')
+        : acCur.surfaceMaxCap
   };
 
   // Prepaid Weight Slabs
@@ -568,6 +634,7 @@ function validateAndNormalizeShippingConfig(input = {}, baseConfig = null) {
         ? assertNonNegativeNumber(afIn.threshold, 'allIndiaFreeDelivery.threshold')
         : afCur.threshold,
     applyToSurfaceOnly: parseBool(afIn.applyToSurfaceOnly, afCur.applyToSurfaceOnly),
+    applyToCod: parseBool(afIn.applyToCod, afCur.applyToCod),
     showPromoMessage: parseBool(afIn.showPromoMessage, afCur.showPromoMessage),
     promoMessage:
       afIn.promoMessage !== undefined
@@ -727,6 +794,7 @@ function buildPublicShippingRules(sourceConfig, checkoutRules = {}) {
       enabled: Boolean(cfg.allIndiaFreeDelivery.enabled),
       threshold: cfg.allIndiaFreeDelivery.threshold,
       applyToSurfaceOnly: cfg.allIndiaFreeDelivery.applyToSurfaceOnly,
+      applyToCod: cfg.allIndiaFreeDelivery.applyToCod !== false,
       showPromoMessage: cfg.allIndiaFreeDelivery.showPromoMessage,
       promoMessage: cfg.allIndiaFreeDelivery.promoMessage,
       unlockedMessage: cfg.allIndiaFreeDelivery.unlockedMessage

@@ -1,5 +1,5 @@
 const User = require('../models/User');
-const { normalizeIndianMobile } = require('./phone');
+const { normalizeIndianMobile, validateIndianMobile } = require('./phone');
 
 const MAX_SAVED_ADDRESSES = 5;
 const VALID_ADDRESS_LABELS = ['Home', 'Work', 'Other'];
@@ -46,7 +46,8 @@ function validateAndNormalizeAddress(input, fallback = null) {
   const label = normalizeAddressLabel(hasField('label') ? src.label : base.label);
   const fullName = String(hasField('fullName') ? (src.fullName ?? '') : (base.fullName ?? '')).trim();
   const rawPhone = hasField('phone') ? src.phone : base.phone;
-  const phone = normalizeIndianMobile(rawPhone);
+  const phoneCheck = validateIndianMobile(rawPhone);
+  const phone = phoneCheck.valid ? phoneCheck.phone : null;
   const addressLine1 = String(
     hasField('addressLine1') ? (src.addressLine1 ?? '') : (base.addressLine1 ?? '')
   ).trim();
@@ -161,7 +162,8 @@ async function saveFirstOrderAddressIfEmpty(userId, shippingAddress, fallbackNam
   const city = String(shippingAddress.city || '').trim();
   const state = String(shippingAddress.state || '').trim();
   const pincode = normalizePincode(shippingAddress.zipCode || shippingAddress.pincode);
-  const phone = normalizeIndianMobile(shippingAddress.phone);
+  const phoneCheck = validateIndianMobile(shippingAddress.phone);
+  const phone = phoneCheck.valid ? phoneCheck.phone : null;
 
   if (!street || street.length < 3 || !city || !state || !INDIAN_PINCODE_REGEX.test(pincode) || !phone) {
     return false;

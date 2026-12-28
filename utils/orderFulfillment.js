@@ -3,7 +3,14 @@ const Product = require('../models/Product');
 const Order = require('../models/Order');
 const sendEmail = require('./sendEmail');
 const { fulfillOrderWithShiprocket } = require('./shiprocket');
+const { getCachedComplianceState } = require('./productCompliance');
+const { getEffectiveShippingConfig } = require('./shippingConfig');
 const responseCache = require('./responseCache');
+const {
+  appendStatusHistory,
+  computeExpectedDeliveryText,
+  ensureLocalDeliveryOtpIfNeeded
+} = require('./orderAutomation');
 
 /**
  * Decrement product stock, increment sold counts, and clear user's cart.
@@ -41,11 +48,17 @@ async function sendOrderConfirmationEmail(order, user) {
       .join('');
 
     const shippingCharge = Number(order.shippingCharge ?? order.shippingPrice ?? 0);
+    const normalizedPayMethod = String(order.paymentMethod || '').trim().toUpperCase();
+    const displayPaymentMethod = ['RAZORPAY', 'PREPAID', 'ONLINE'].includes(normalizedPayMethod)
+      ? 'Online (UPI / Card)'
+      : normalizedPayMethod === 'COD'
+        ? 'Cash on Delivery (COD)'
+        : (order.paymentMethod || 'Online');
     const deliveryLabel =
       order.deliveryMode === 'quick'
         ? 'Local Fast Delivery (Same-Day)'
         : order.deliveryMode === 'local'
-          ? 'Local Store Delivery (Same / Next Day)'
+          ? 'Local Delivery (Same-Day)'
           : 'Standard Delivery (All-India)';
 
     const emailMessage = `
@@ -56,7 +69,7 @@ async function sendOrderConfirmationEmail(order, user) {
 
         <div style="background: #f9f9f9; padding: 15px; border-radius: 5px; margin: 20px 0;">
           <p style="margin: 0;"><strong>Order ID:</strong> #${order._id.toString().slice(-8).toUpperCase()}</p>
-          <p style="margin: 5px 0 0 0;"><strong>Payment Method:</strong> ${order.paymentMethod}</p>
+          <p style="margin: 5px 0 0 0;"><strong>Payment Method:</strong> ${displayPaymentMethod}</p>
           <p style="margin: 5px 0 0 0;"><strong>Delivery Speed:</strong> ${deliveryLabel}</p>
           ${order.estimatedDelivery ? `<p style="margin: 5px 0 0 0;"><strong>Estimated Delivery:</strong> ${order.estimatedDelivery}</p>` : ''}
           ${order.awbCode ? `<p style="margin: 5px 0 0 0;"><strong>AWB Tracking:</strong> ${order.awbCode} (${order.courierName || 'Shiprocket'})</p>` : ''}
@@ -126,10 +139,13 @@ async function dispatchOrderToShiprocket(orderId) {
       populatedOrder.trackingProvider = populatedOrder.courierName;
       populatedOrder.estimatedDelivery =
         populatedOrder.estimatedDelivery || 'Same-Day / 2-4 hrs';
+      populatedOrder.expectedDeliveryText =
+        populatedOrder.expectedDeliveryText || computeExpectedDeliveryText(populatedOrder);
       populatedOrder.shippingStatus = 'Local Delivery Scheduled';
       populatedOrder.shippingSyncStatus = 'SYNCED';
       populatedOrder.shiprocketBooked = false;
       populatedOrder.shippingSyncError = '';
+      await ensureLocalDeliveryOtpIfNeeded(populatedOrder);
       const hasLocalEntry = (populatedOrder.trackingHistory || []).some(
         (entry) => entry.status === 'Local Delivery Scheduled'
       );
@@ -141,6 +157,12 @@ async function dispatchOrderToShiprocket(orderId) {
           timestamp: new Date()
         });
       }
+      appendStatusHistory(populatedOrder, {
+        status: 'Local Delivery Scheduled',
+        label: 'Local Delivery Scheduled',
+        note: 'Assigned to ZionBazaar Local Self-Delivery.',
+        updatedBy: 'system'
+      });
       await populatedOrder.save();
       return populatedOrder;
     }
@@ -152,7 +174,19 @@ async function dispatchOrderToShiprocket(orderId) {
       return populatedOrder;
     }
 
-    await fulfillOrderWithShiprocket(populatedOrder);
+    let pickupLatOverride = null;
+    let pickupLngOverride = null;
+    try {
+      const complianceState = await getCachedComplianceState();
+      const shippingCfg = getEffectiveShippingConfig(complianceState?.siteConfig);
+      pickupLatOverride = shippingCfg.pickupLat;
+      pickupLngOverride = shippingCfg.pickupLng;
+    } catch (_) {}
+
+    await fulfillOrderWithShiprocket(populatedOrder, {
+      pickupLatOverride,
+      pickupLngOverride
+    });
     return populatedOrder;
   } catch (err) {
     console.error(`[Dispatch Error] Order ${orderId}:`, err.message);

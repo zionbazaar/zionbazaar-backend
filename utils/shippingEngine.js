@@ -11,9 +11,9 @@ const PINCODE_META_CACHE = new Map();
 const PINCODE_CACHE_MAX_ENTRIES = 2000;
 const PINCODE_LOOKUP_TIMEOUT_MS = 2200;
 
-const STANDARD_LIVE_TIMEOUT_MS = 4500;
-const HYPERLOCAL_LIVE_TIMEOUT_MS = 4000;
-const SHIPROCKET_OVERALL_DEADLINE_MS = 5500;
+const STANDARD_LIVE_TIMEOUT_MS = 5000;
+const HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS = 8000;
+const SHIPROCKET_OVERALL_DEADLINE_MS = 9000;
 
 const QUOTE_CACHE = new Map();
 const LIVE_SR_CACHE = new Map();
@@ -22,6 +22,7 @@ const QUOTE_CACHE_MAX_ENTRIES = 500;
 
 const BUILTIN_LOCAL_PINCODE_MAP = new Map([
   ['421302', { city: 'Bhiwandi', state: 'Maharashtra', country: 'India' }],
+  ['421305', { city: 'Bhiwandi', state: 'Maharashtra', country: 'India' }],
   ['421308', { city: 'Bhiwandi', state: 'Maharashtra', country: 'India' }]
 ]);
 
@@ -112,6 +113,7 @@ const COUNTRY_ALIAS_MAP = new Map([
 
 const OFFLINE_PINCODE_PREFIX_HINTS = [
   { prefix: '421302', city: 'Bhiwandi', state: 'Maharashtra', country: 'India' },
+  { prefix: '421305', city: 'Bhiwandi', state: 'Maharashtra', country: 'India' },
   { prefix: '421308', city: 'Bhiwandi', state: 'Maharashtra', country: 'India' },
   { prefix: '400', city: 'Mumbai', state: 'Maharashtra', country: 'India' },
   { prefix: '401', city: 'Thane', state: 'Maharashtra', country: 'India' },
@@ -417,100 +419,321 @@ function computePrepaidSurfaceRate({
   billableWeightKg,
   config,
   matchedZoneRule,
-  cheapestSurface
+  cheapestSurface,
+  useBaseFreightOnly = false
 }) {
   const fallbackFee = Number(config.fallbackStandardFee ?? 59);
-  const liveOrFallback = cheapestSurface ? cheapestSurface.liveTotalRate : fallbackFee;
+  const liveSurfaceValue = cheapestSurface
+    ? (useBaseFreightOnly
+        ? (cheapestSurface.liveBaseFreight > 0 ? cheapestSurface.liveBaseFreight : cheapestSurface.liveTotalRate)
+        : cheapestSurface.liveTotalRate)
+    : fallbackFee;
+  const surfaceBaseRate = Number(config.allIndiaCouriers?.surfaceBaseRate || 0);
+  const surfaceMaxCap = Number(config.allIndiaCouriers?.surfaceMaxCap || 0);
+
+  const applyFloorAndCap = (rawRate, { applyFloor = true } = {}) => {
+    let adjusted = Number(rawRate || 0);
+    if (applyFloor && surfaceBaseRate > 0) {
+      adjusted = Math.max(surfaceBaseRate, adjusted);
+    }
+    if (surfaceMaxCap > 0) {
+      adjusted = Math.min(surfaceMaxCap, adjusted);
+    }
+    return Math.max(0, Math.ceil(adjusted));
+  };
 
   if (matchedZoneRule) {
     if (matchedZoneRule.pricingOverrideMode === 'free') {
       return 0;
     }
     if (matchedZoneRule.pricingOverrideMode === 'fixed_rate') {
-      return Number(matchedZoneRule.fixedPrepaidRate || 0);
+      return Math.max(0, Math.ceil(Number(matchedZoneRule.fixedPrepaidRate || 0)));
     }
     if (matchedZoneRule.pricingOverrideMode === 'live_rate') {
-      return liveOrFallback;
+      return applyFloorAndCap(liveSurfaceValue);
     }
   }
 
   const slabs = config.prepaidSlabs;
   if (billableWeightKg <= 0.5) {
     if (slabs.slab0To05.pricingMode === 'fixed') {
-      return Number(slabs.slab0To05.fixedRate ?? 49);
+      return Math.max(0, Math.ceil(Number(slabs.slab0To05.fixedRate ?? 49)));
     }
-    return liveOrFallback;
+    return applyFloorAndCap(liveSurfaceValue);
   }
 
   if (billableWeightKg <= 1.0) {
     if (slabs.slab05To1.pricingMode === 'fixed') {
-      return Number(slabs.slab05To1.fixedRate ?? 69);
+      return Math.max(0, Math.ceil(Number(slabs.slab05To1.fixedRate ?? 69)));
     }
-    return liveOrFallback;
+    return applyFloorAndCap(liveSurfaceValue);
   }
 
   // Heavy (> 1 kg)
   const heavy = slabs.slabAbove1;
   if (heavy.pricingMode === 'fixed_plus_per_kg') {
     const extraKgs = Math.max(0, Math.ceil(billableWeightKg - 1));
-    return Number(heavy.fixedBaseRate ?? 99) + extraKgs * Number(heavy.perExtraKgRate ?? 40);
+    return Math.max(0, Math.ceil(Number(heavy.fixedBaseRate ?? 99) + extraKgs * Number(heavy.perExtraKgRate ?? 40)));
   }
 
-  let rate = liveOrFallback;
+  let rate = liveSurfaceValue;
   if (Number(heavy.markupPercent || 0) !== 0) {
     rate = Math.ceil(rate * (1 + Number(heavy.markupPercent) / 100));
   }
   if (Number(heavy.maxCap || 0) > 0) {
     rate = Math.min(Number(heavy.maxCap), rate);
   }
-  return Math.max(0, Math.ceil(rate));
+  return applyFloorAndCap(rate);
+}
+
+function buildSurfaceOptionFromQuote({
+  billableWeightKg,
+  config,
+  matchedZoneRule = null,
+  cheapestSurface = null,
+  isCod = false,
+  freeThresholdUnlocked = false,
+  applyFreeToCod = true
+}) {
+  const isForceFreeZone = matchedZoneRule?.pricingOverrideMode === 'free';
+  const surfaceFree = Boolean(freeThresholdUnlocked || isForceFreeZone);
+
+  if (!isCod) {
+    const originalRate = computePrepaidSurfaceRate({
+      billableWeightKg,
+      config,
+      matchedZoneRule,
+      cheapestSurface,
+      useBaseFreightOnly: false
+    });
+    const finalRate = surfaceFree ? 0 : originalRate;
+    return makeOptionPayload({
+      id: 'shiprocket_surface',
+      mode: 'standard',
+      transportMode: 'surface',
+      badge: 'SURFACE',
+      label: config.allIndiaCouriers.surfaceLabel || 'Standard Delivery (Surface)',
+      courierId: cheapestSurface?.courierId || null,
+      courierName: cheapestSurface?.courierName || 'Standard Courier',
+      eta: cheapestSurface?.estimatedDelivery || '3–6 Days',
+      rate: finalRate,
+      originalRate,
+      isFree: finalRate === 0,
+      baseRate: finalRate,
+      codExtraFee: 0,
+      bypassShiprocket: false,
+      isFallback: !cheapestSurface
+    });
+  }
+
+  const effCodMode =
+    matchedZoneRule?.codPricingMode && matchedZoneRule.codPricingMode !== 'use_global'
+      ? matchedZoneRule.codPricingMode
+      : config.codRules.pricingMode;
+  const effCodFee =
+    matchedZoneRule?.codPricingMode === 'shipping_plus_fixed_fee'
+      ? Number(matchedZoneRule.codFixedFee ?? 45)
+      : Number(config.codRules.fixedCodFee ?? 45);
+
+  const baseRate = computePrepaidSurfaceRate({
+    billableWeightKg,
+    config,
+    matchedZoneRule,
+    cheapestSurface,
+    useBaseFreightOnly: true
+  });
+
+  let codExtraFee;
+  if (effCodMode === 'live_cod') {
+    codExtraFee = cheapestSurface
+      ? Math.max(0, Number(cheapestSurface.codCharges || 0) || Math.max(0, Number(cheapestSurface.liveTotalRate || 0) - Number(cheapestSurface.liveBaseFreight || 0)))
+      : effCodFee;
+  } else {
+    codExtraFee = effCodFee;
+  }
+
+  const originalRate = Math.ceil(baseRate + codExtraFee);
+  const effectiveBase = surfaceFree ? 0 : baseRate;
+  const effectiveCodFee = surfaceFree && applyFreeToCod ? 0 : codExtraFee;
+  const finalRate = Math.ceil(effectiveBase + effectiveCodFee);
+
+  return makeOptionPayload({
+    id: 'shiprocket_surface',
+    mode: 'standard',
+    transportMode: 'surface',
+    badge: 'SURFACE',
+    label: config.allIndiaCouriers.surfaceLabel || 'Standard Delivery (Surface)',
+    courierId: cheapestSurface?.courierId || null,
+    courierName: cheapestSurface?.courierName || 'Standard Courier',
+    eta: cheapestSurface?.estimatedDelivery || '3–6 Days',
+    rate: finalRate,
+    originalRate,
+    isFree: finalRate === 0,
+    baseRate: effectiveBase,
+    codExtraFee: effectiveCodFee,
+    bypassShiprocket: false,
+    isFallback: !cheapestSurface
+  });
+}
+
+function roundCurrency2(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Number(Math.max(0, num).toFixed(2));
 }
 
 function makeOptionPayload({
   id,
   mode,
   transportMode,
+  shippingType = '',
   badge,
   label,
   courierId = null,
   courierName = '',
   eta = '',
+  estimatedDeliveryMinutes = null,
   rate = 0,
+  realRate = null,
   originalRate = null,
   isFree = false,
   baseRate = null,
   codExtraFee = 0,
+  codSupported = true,
+  isCheapestQuick = false,
   bypassShiprocket = false,
   isFallback = false,
   distanceKm = null,
   note = ''
 }) {
-  const cleanRate = Math.max(0, Math.ceil(Number(rate || 0)));
+  const cleanRate = roundCurrency2(rate);
   const cleanOrig = originalRate !== null && originalRate !== undefined
-    ? Math.max(0, Math.ceil(Number(originalRate)))
+    ? roundCurrency2(originalRate)
     : cleanRate;
   return {
     id,
     mode,
     transportMode,
+    ...(shippingType ? { shippingType } : {}),
     badge,
     label,
     courierId,
     courierName,
     eta,
     estimatedDelivery: eta,
+    ...(estimatedDeliveryMinutes !== null && estimatedDeliveryMinutes !== undefined
+      ? { estimatedDeliveryMinutes }
+      : {}),
     rate: cleanRate,
+    realRate: realRate !== null && realRate !== undefined ? roundCurrency2(realRate) : cleanRate,
     shippingCharge: cleanRate,
     originalRate: cleanOrig,
     isFree: Boolean(isFree || cleanRate === 0),
-    baseRate: baseRate !== null && baseRate !== undefined ? Math.max(0, Math.ceil(Number(baseRate))) : cleanRate,
-    codExtraFee: Math.max(0, Math.ceil(Number(codExtraFee || 0))),
+    baseRate: baseRate !== null && baseRate !== undefined ? roundCurrency2(baseRate) : cleanRate,
+    codExtraFee: roundCurrency2(codExtraFee),
+    codSupported: Boolean(codSupported),
+    ...(isCheapestQuick ? { isCheapestQuick: true } : {}),
     bypassShiprocket: Boolean(bypassShiprocket),
     isFallback: Boolean(isFallback),
     isSurface: transportMode === 'surface',
     ...(distanceKm !== null && distanceKm !== undefined ? { distanceKm } : {}),
     ...(note ? { note } : {})
   };
+}
+
+function buildQuickOptionsFromResult(quickVal, { isCod = false, distanceKm = null } = {}) {
+  if (!quickVal || !quickVal.available) return { quickOptions: [], quickRiders: [] };
+
+  let rawRiders = Array.isArray(quickVal.riders) && quickVal.riders.length > 0
+    ? quickVal.riders
+    : (quickVal.courier ? [quickVal.courier] : []);
+
+  if (rawRiders.length === 0) return { quickOptions: [], quickRiders: [] };
+
+  const normalizedRiders = rawRiders
+    .map((r) => {
+      const rateVal = roundCurrency2(r.realRate ?? r.liveTotalRate ?? r.rate ?? r.shippingCharge ?? 0);
+      const cId = r.courier_company_id ?? r.courierId ?? null;
+      const cName = String(r.courier_name || r.courierName || 'Shiprocket Quick').trim();
+      const etdStr = String(r.etd || r.estimatedDelivery || '30–60 mins').trim();
+      const codCharges = roundCurrency2(r.codCharges ?? 0);
+      const freightCharge = roundCurrency2(
+        r.freightCharge ?? r.liveBaseFreight ?? Math.max(0, rateVal - codCharges)
+      );
+      return {
+        courier_company_id: cId,
+        courierId: cId,
+        courier_name: cName,
+        courierName: cName,
+        realRate: rateVal,
+        rate: rateVal,
+        freightCharge,
+        codCharges,
+        estimatedDeliveryMinutes: r.estimatedDeliveryMinutes ?? null,
+        etd: etdStr,
+        estimatedDelivery: r.estimatedDelivery || etdStr,
+        codSupported: r.codSupported !== false,
+        rating: Number(r.rating || 0),
+        distanceKm: r.distanceKm ?? distanceKm
+      };
+    })
+    .sort((a, b) => {
+      const diff = a.realRate - b.realRate;
+      if (diff !== 0) return diff;
+      const mA = a.estimatedDeliveryMinutes ?? Number.POSITIVE_INFINITY;
+      const mB = b.estimatedDeliveryMinutes ?? Number.POSITIVE_INFINITY;
+      return mA - mB;
+    });
+
+  const seenIds = new Set();
+  const quickOptions = [];
+  const quickRiders = [];
+
+  normalizedRiders.forEach((rider, idx) => {
+    let optionId = idx === 0 ? 'shiprocket_quick' : `shiprocket_quick_${rider.courier_company_id ?? idx}`;
+    if (seenIds.has(optionId)) {
+      optionId = `shiprocket_quick_${idx}`;
+    }
+    seenIds.add(optionId);
+
+    const prepaidSavingsNote =
+      isCod && rider.codCharges > 0
+        ? `Pay Online (Prepaid) to save ₹${rider.codCharges} COD fee`
+        : '';
+
+    quickRiders.push({
+      ...rider,
+      optionId
+    });
+
+    quickOptions.push(
+      makeOptionPayload({
+        id: optionId,
+        mode: 'quick',
+        transportMode: 'quick',
+        shippingType: 'shiprocket_hyperlocal',
+        badge: 'QUICK',
+        isCheapestQuick: idx === 0,
+        label: rider.courier_name,
+        courierId: rider.courier_company_id,
+        courierName: rider.courier_name,
+        eta: rider.etd,
+        estimatedDeliveryMinutes: rider.estimatedDeliveryMinutes,
+        rate: rider.realRate,
+        realRate: rider.realRate,
+        originalRate: rider.realRate,
+        isFree: rider.realRate === 0,
+        baseRate: rider.freightCharge,
+        codExtraFee: rider.codCharges,
+        codSupported: rider.codSupported,
+        bypassShiprocket: false,
+        distanceKm: rider.distanceKm,
+        note: prepaidSavingsNote
+      })
+    );
+  });
+
+  return { quickOptions, quickRiders };
 }
 
 /**
@@ -550,31 +773,46 @@ async function calculateQuote({
   }
 
   let parcel;
-  if (parcelSpecs && Number(parcelSpecs.billableWeightKg) > 0) {
+  if (parcelSpecs && Number(parcelSpecs.actualWeightKg || parcelSpecs.billableWeightKg) > 0) {
     parcel = parcelSpecs;
   } else if (Number.isFinite(Number(weightKg)) && Number(weightKg) > 0) {
     const w = Number(Number(weightKg).toFixed(2));
-    const billable = Math.max(0.5, w);
     const dims = calculateParcelSpecs([{ product: { weight: w, length: 10, breadth: 10, height: 5 }, quantity: 1 }]);
     parcel = {
       ...dims,
       actualWeightKg: w,
-      billableWeightKg: billable,
-      weight: billable
+      billableWeightKg: w,
+      weight: w
     };
   } else {
     parcel = calculateParcelSpecs(items);
   }
 
   const srClient = shiprocketClient || shiprocket;
-  const srConfig = shiprocket.getShiprocketConfig();
+  const srConfig = srClient.getShiprocketConfig ? srClient.getShiprocketConfig() : shiprocket.getShiprocketConfig();
   const rawLat = shiprocket.parseCoordinate(deliveryLat ?? lat);
   const rawLng = shiprocket.parseCoordinate(deliveryLng ?? lng);
   const hasDeliveryCoords = shiprocket.isValidCoordinatePair(rawLat, rawLng);
-  const hasPickupCoords = shiprocket.isValidCoordinatePair(srConfig.pickupLat, srConfig.pickupLng);
+
+  let resolvedPickup = {
+    lat: srConfig.pickupLat,
+    lng: srConfig.pickupLng,
+    source: shiprocket.isValidCoordinatePair(srConfig.pickupLat, srConfig.pickupLng) ? 'env' : 'none'
+  };
+  if (shiprocket.isValidCoordinatePair(config.pickupLat, config.pickupLng)) {
+    resolvedPickup = { lat: config.pickupLat, lng: config.pickupLng, source: 'admin' };
+  } else if (typeof srClient.resolvePickupCoordinates === 'function') {
+    resolvedPickup = await srClient.resolvePickupCoordinates({
+      pickupLatOverride: config.pickupLat,
+      pickupLngOverride: config.pickupLng,
+      allowApiLookup: hasDeliveryCoords
+    });
+  }
+
+  const hasPickupCoords = shiprocket.isValidCoordinatePair(resolvedPickup.lat, resolvedPickup.lng);
   const distanceKm =
     hasDeliveryCoords && hasPickupCoords
-      ? Number(shiprocket.calculateDistanceKm(srConfig.pickupLat, srConfig.pickupLng, rawLat, rawLng).toFixed(2))
+      ? Number(shiprocket.calculateDistanceKm(resolvedPickup.lat, resolvedPickup.lng, rawLat, rawLng).toFixed(2))
       : null;
 
   const canUseQuoteCache = !shiprocketClient && !configOverride;
@@ -584,8 +822,9 @@ async function calculateQuote({
   const roundedLatLng = hasDeliveryCoords ? `${rawLat.toFixed(3)},${rawLng.toFixed(3)}` : '';
   const srCacheKey = [
     String(srConfig.pickupPincode || ''),
+    hasPickupCoords ? `${Number(resolvedPickup.lat).toFixed(4)},${Number(resolvedPickup.lng).toFixed(4)}` : 'nopickup',
     cleanPin,
-    Number(parcel.billableWeightKg || 0.5).toFixed(2),
+    Number(parcel.actualWeightKg || parcel.billableWeightKg || 0.5).toFixed(2),
     isCod ? '1' : '0',
     hasDeliveryCoords ? '1' : '0',
     roundedLatLng
@@ -607,9 +846,14 @@ async function calculateQuote({
   }
 
   const lz = config.localZone;
-  const inLocalPincodes = Boolean(cleanPin && Array.isArray(lz.pincodes) && lz.pincodes.includes(cleanPin));
+  const pickupPin = String(srConfig.pickupPincode || '421302').trim();
+  const inConfiguredLocalPincodes = Boolean(cleanPin && Array.isArray(lz.pincodes) && lz.pincodes.includes(cleanPin));
+  const inBuiltinLocalPincodes = Boolean(cleanPin && BUILTIN_LOCAL_PINCODE_MAP.has(cleanPin));
+  const isPreliminaryLocalPin = Boolean(
+    inConfiguredLocalPincodes || inBuiltinLocalPincodes || (pickupPin && cleanPin === pickupPin)
+  );
   const withinLocalRadius = distanceKm !== null && distanceKm <= Number(lz.radiusKm || 15);
-  const isLocalZone = Boolean(lz.enabled && (inLocalPincodes || withinLocalRadius));
+  const preliminaryLocalZone = Boolean(lz.enabled && (isPreliminaryLocalPin || withinLocalRadius));
 
   const movThreshold = config.minOrderValueEnabled ? Number(config.minOrderValue || 0) : 0;
   const movPassed = !config.minOrderValueEnabled || movThreshold <= 0 || numericSubtotal >= movThreshold;
@@ -630,7 +874,7 @@ async function calculateQuote({
   let prefetchedDualSuccess = false;
 
   const shouldPrefetchCaseBDual =
-    !isLocalZone &&
+    !preliminaryLocalZone &&
     !codMaxBlocked &&
     (config.allIndiaCouriers.enableSurface || config.allIndiaCouriers.enableAir) &&
     (!isCod || config.codRules.enabled !== false || (Array.isArray(config.zoneRules) && config.zoneRules.length > 0));
@@ -643,6 +887,16 @@ async function calculateQuote({
     pincodeLookupFn,
     localPincodes: lz.pincodes
   });
+  const pickupGeoPromise = pickupPin
+    ? resolveGeoContext({
+        pincode: pickupPin,
+        city: '',
+        state: '',
+        country: 'India',
+        pincodeLookupFn,
+        localPincodes: lz.pincodes
+      })
+    : Promise.resolve({ normCity: '' });
 
   if (shouldPrefetchCaseBDual) {
     const cachedSr = canUseQuoteCache
@@ -680,7 +934,7 @@ async function calculateQuote({
         });
 
       await runWithDeadline(
-        Promise.allSettled([geoPromise, dualTask]),
+        Promise.allSettled([geoPromise, pickupGeoPromise, dualTask]),
         SHIPROCKET_OVERALL_DEADLINE_MS,
         'Shipping quote overall deadline reached'
       ).catch(() => {});
@@ -708,6 +962,18 @@ async function calculateQuote({
   } else {
     geo = await geoPromise;
   }
+
+  const pickupGeo = await pickupGeoPromise.catch(() => ({ normCity: '' }));
+  const isSameCityAsPickup = Boolean(
+    (cleanPin && pickupPin && cleanPin === pickupPin) ||
+      (geo.normCity && pickupGeo.normCity && geo.normCity === pickupGeo.normCity)
+  );
+  const isLocalZone = Boolean(
+    lz.enabled && (isPreliminaryLocalPin || withinLocalRadius || isSameCityAsPickup)
+  );
+  const hideAirForLocalOrSameCity = Boolean(
+    isLocalZone || isSameCityAsPickup || isPreliminaryLocalPin
+  );
 
   const zoneMatchResult = !isLocalZone ? matchBestZoneRule(config.zoneRules, geo) : null;
   const matchedZoneRule = zoneMatchResult ? zoneMatchResult.rule : null;
@@ -766,8 +1032,10 @@ async function calculateQuote({
   let quickStatus = {
     checked: false,
     available: false,
-    reason: null
+    debugReason: hasDeliveryCoords ? null : 'MISSING_DROP_COORDINATES',
+    reason: hasDeliveryCoords ? null : 'Pin exact location on map for live Quick Rider rates'
   };
+  let quickRiders = [];
   let options = [];
   let defaultOptionId = null;
   let freeDeliveryBanner = {
@@ -795,10 +1063,11 @@ async function calculateQuote({
           id: 'local_self',
           mode: 'local',
           transportMode: 'local_self',
+          shippingType: 'local_self',
           badge: 'LOCAL',
-          label: sd.label || 'Local Self-Delivery (Bhiwandi)',
+          label: sd.label || 'Local Delivery (Bhiwandi)',
           courierId: null,
-          courierName: sd.label || 'Local Self-Delivery (Bhiwandi)',
+          courierName: 'ZionBazaar Store Dispatch',
           eta: sd.etaText || 'Same-Day / 2-4 hrs',
           rate: selfFinalRate,
           originalRate: selfOrigRate,
@@ -806,7 +1075,8 @@ async function calculateQuote({
           baseRate: selfFree ? 0 : Number(sd.charge ?? 30),
           codExtraFee: selfCodFee,
           bypassShiprocket: true,
-          distanceKm
+          distanceKm,
+          note: 'Same-Day Local Delivery (2–4 hrs) • ZionBazaar Store Dispatch'
         })
       : null;
 
@@ -814,11 +1084,12 @@ async function calculateQuote({
       quickStatus = {
         checked: false,
         available: false,
-        reason: 'Shiprocket bypassed (Local Self-Delivery Only mode)'
+        debugReason: 'SELF_DELIVERY_ONLY_MODE',
+        reason: null
       };
       if (isCod && !selfAllowedForMethod) {
         codInfo.allowed = false;
-        codInfo.blockedReason = codInfo.blockedReason || 'Cash on Delivery is unavailable for Local Self-Delivery.';
+        codInfo.blockedReason = codInfo.blockedReason || 'Cash on Delivery is unavailable for Local Delivery.';
       } else if (localSelfOption) {
         options.push(localSelfOption);
         defaultOptionId = 'local_self';
@@ -835,12 +1106,14 @@ async function calculateQuote({
         });
       }
     } else {
-      // 'shiprocket_live' OR 'both_self_and_quick'
+      // 'shiprocket_live' OR 'both_self_and_quick':
+      // Fetch live Shiprocket Quick riders sorted cheapest-first; show Local Self-Delivery cleanly
+      // separately below (when enabled) or as clean fallback when zero Quick riders are available.
       let quickVal = null;
       let quickTimedOut = false;
       let quickErrored = false;
-      let dualVal = null;
-      let shiprocketReachable = false;
+      let dualVal = prefetchedDualDone ? prefetchedDualResult : null;
+      let shiprocketReachable = prefetchedDualDone ? prefetchedDualSuccess : false;
 
       const cachedLocalSr = canUseQuoteCache
         ? getLruCache(LIVE_SR_CACHE, srCacheKey, QUOTE_CACHE_TTL_MS)
@@ -854,13 +1127,16 @@ async function calculateQuote({
       } else {
         const allowQuickNow = Boolean(hasDeliveryCoords);
         const parallelTasks = [];
+        const parcelActualWeight = Number(parcel.actualWeightKg || parcel.billableWeightKg || 0.5);
 
         if (allowQuickNow) {
           const hyperPromise = srClient.getHyperlocalServiceability({
             deliveryPincode: cleanPin,
             deliveryLat: rawLat,
             deliveryLng: rawLng,
-            weight: parcel.billableWeightKg,
+            pickupLatOverride: config.pickupLat,
+            pickupLngOverride: config.pickupLng,
+            weight: parcelActualWeight,
             length: parcel.length,
             breadth: parcel.breadth,
             height: parcel.height,
@@ -868,14 +1144,14 @@ async function calculateQuote({
             declaredValue: numericSubtotal,
             localPincodesOverride: lz.pincodes,
             localRadiusKmOverride: lz.radiusKm,
-            timeoutMs: HYPERLOCAL_LIVE_TIMEOUT_MS
+            timeoutMs: HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS
           });
 
           parallelTasks.push(
-            runWithDeadline(hyperPromise, HYPERLOCAL_LIVE_TIMEOUT_MS, 'Hyperlocal riders did not respond in time')
+            runWithDeadline(hyperPromise, HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS, 'Hyperlocal riders did not respond in time')
               .then((val) => {
                 quickVal = val;
-                if (val && !val.available && /timed out|did not respond/i.test(String(val.reason || ''))) {
+                if (val && !val.available && (val.debugReason === 'SHIPROCKET_TIMEOUT' || /timed out|did not respond/i.test(String(val.reason || '')))) {
                   quickTimedOut = true;
                 }
               })
@@ -888,38 +1164,45 @@ async function calculateQuote({
           );
         }
 
-        const dualPromise = srClient.getDualServiceability({
-          deliveryPincode: cleanPin,
-          weight: parcel.billableWeightKg,
-          length: parcel.length,
-          breadth: parcel.breadth,
-          height: parcel.height,
-          isCod,
-          declaredValue: numericSubtotal,
-          timeoutMs: STANDARD_LIVE_TIMEOUT_MS
-        });
+        if (!prefetchedDualDone && config.allIndiaCouriers.enableSurface) {
+          const dualPromise = srClient.getDualServiceability({
+            deliveryPincode: cleanPin,
+            weight: parcel.billableWeightKg,
+            length: parcel.length,
+            breadth: parcel.breadth,
+            height: parcel.height,
+            isCod,
+            declaredValue: numericSubtotal,
+            timeoutMs: STANDARD_LIVE_TIMEOUT_MS
+          });
 
-        parallelTasks.push(
-          runWithDeadline(dualPromise, STANDARD_LIVE_TIMEOUT_MS, 'Standard serviceability timed out')
-            .then((val) => {
-              dualVal = val;
-              shiprocketReachable = true;
-            })
-            .catch((err) => {
-              console.warn('[ShippingEngine] Local dual serviceability fallback:', err.message);
-              shiprocketReachable = false;
-            })
-        );
+          parallelTasks.push(
+            runWithDeadline(dualPromise, STANDARD_LIVE_TIMEOUT_MS, 'Standard serviceability timed out')
+              .then((val) => {
+                dualVal = val;
+                shiprocketReachable = true;
+              })
+              .catch((err) => {
+                console.warn('[ShippingEngine] Local dual serviceability fallback:', err.message);
+                shiprocketReachable = false;
+              })
+          );
+        }
 
-        await runWithDeadline(
-          Promise.allSettled(parallelTasks),
-          SHIPROCKET_OVERALL_DEADLINE_MS,
-          'Shiprocket live quote deadline reached'
-        ).catch(() => {
-          if (allowQuickNow && !quickVal) quickTimedOut = true;
-        });
+        if (parallelTasks.length > 0) {
+          await runWithDeadline(
+            Promise.allSettled(parallelTasks),
+            SHIPROCKET_OVERALL_DEADLINE_MS,
+            'Shiprocket live quote deadline reached'
+          ).catch(() => {
+            if (allowQuickNow && !quickVal) quickTimedOut = true;
+          });
+        }
 
-        if (canUseQuoteCache && shiprocketReachable && !quickTimedOut) {
+        const quickStableForCache =
+          !allowQuickNow ||
+          (!quickTimedOut && !quickErrored && quickVal?.debugReason !== 'SHIPROCKET_API_ERROR');
+        if (canUseQuoteCache && shiprocketReachable && quickStableForCache) {
           setLruCache(
             LIVE_SR_CACHE,
             srCacheKey,
@@ -936,164 +1219,110 @@ async function calculateQuote({
         }
       }
 
+      const shiprocketCodAllowed = !codMaxBlocked && (!isCod || config.codRules.enabled !== false);
+      if (isCod && !shiprocketCodAllowed && !localSelfOption) {
+        codInfo.allowed = false;
+        codInfo.blockedReason = codInfo.blockedReason || 'Cash on Delivery is disabled.';
+      }
+
+      const builtQuick =
+        (!isCod || shiprocketCodAllowed)
+          ? buildQuickOptionsFromResult(quickVal, { isCod, distanceKm })
+          : { quickOptions: [], quickRiders: [] };
+      quickRiders = builtQuick.quickRiders;
+
       if (!hasDeliveryCoords) {
         quickStatus = {
           checked: false,
           available: false,
-          reason: 'Tap ⚡ Quick Delivery or pin your location on the map to check Same-Day delivery'
+          debugReason: 'MISSING_DROP_COORDINATES',
+          ridersCount: 0,
+          pickupSource: resolvedPickup.source,
+          reason: 'Pin exact location on map for live Quick Rider rates'
         };
       } else {
         quickStatus = {
           checked: true,
-          available: Boolean(quickVal?.available && quickVal.courier),
-          reason: quickTimedOut
-            ? 'Hyperlocal riders did not respond in time'
-            : (quickVal?.reason || (quickErrored ? 'Quick serviceability unavailable' : null))
+          available: builtQuick.quickOptions.length > 0,
+          debugReason: builtQuick.quickOptions.length > 0
+            ? null
+            : (quickTimedOut
+                ? 'SHIPROCKET_TIMEOUT'
+                : (quickVal?.debugReason || (quickErrored ? 'SHIPROCKET_API_ERROR' : 'NO_LIVE_RIDERS_IN_AREA'))),
+          codRestricted: Boolean(quickVal?.codRestricted),
+          cheapestPrepaidRate: quickVal?.cheapestPrepaidRate ?? null,
+          prepaidCheaperNotice: quickVal?.prepaidCheaperNotice ?? null,
+          ridersCount: quickRiders.length,
+          pickupSource: quickVal?.pickupCoords?.source || resolvedPickup.source,
+          ...(quickVal?.rawError ? { rawError: quickVal.rawError } : {}),
+          reason: builtQuick.quickOptions.length > 0
+            ? null
+            : (quickTimedOut
+                ? 'Hyperlocal riders did not respond in time'
+                : (quickVal?.reason || (quickErrored ? 'Quick serviceability unavailable' : 'No live Shiprocket Quick riders in area')))
         };
       }
 
-      const shiprocketCodAllowed = !codMaxBlocked && (!isCod || config.codRules.enabled !== false);
-      if (isCod && !shiprocketCodAllowed && (!localSelfOption || lz.mode === 'shiprocket_live')) {
-        codInfo.allowed = Boolean(localSelfOption && (lz.mode === 'both_self_and_quick' || lz.fallbackToSelfWhenQuickOffline));
-        if (!codInfo.allowed) {
-          codInfo.blockedReason = codInfo.blockedReason || 'Cash on Delivery is disabled.';
-        }
+      if (builtQuick.quickOptions.length > 0) {
+        options.push(...builtQuick.quickOptions);
       }
 
-      if (lz.mode === 'both_self_and_quick' && localSelfOption) {
+      const shouldIncludeLocalSelf = Boolean(
+        localSelfOption &&
+          (lz.mode === 'both_self_and_quick' ||
+            lz.fallbackToSelfWhenQuickOffline !== false ||
+            builtQuick.quickOptions.length === 0)
+      );
+      if (shouldIncludeLocalSelf) {
         options.push(localSelfOption);
       }
 
-      if (quickStatus.available && (!isCod || shiprocketCodAllowed)) {
-        const q = quickVal.courier;
-        const qRate = q.liveTotalRate ?? q.shippingCharge ?? 0;
-        options.push(
-          makeOptionPayload({
-            id: 'shiprocket_quick',
-            mode: 'quick',
-            transportMode: 'quick',
-            badge: 'QUICK',
-            label: 'Local Fast Delivery (Same-Day)',
-            courierId: q.courierId,
-            courierName: q.courierName || 'Shiprocket Quick',
-            eta: q.estimatedDelivery || 'Same-Day',
-            rate: qRate,
-            originalRate: qRate,
-            isFree: qRate === 0,
-            baseRate: q.liveBaseFreight ?? qRate,
-            codExtraFee: q.codCharges || 0,
-            bypassShiprocket: false,
-            distanceKm: q.distanceKm ?? distanceKm
-          })
-        );
-      }
-
       const cheapestSurface = dualVal?.cheapestSurface || null;
-      const cheapestAir = dualVal?.cheapestAir || null;
+      const localFreeAllIndiaUnlocked = Boolean(
+        config.allIndiaFreeDelivery.enabled &&
+          (Number(config.allIndiaFreeDelivery.threshold || 0) === 0 ||
+            numericSubtotal >= Number(config.allIndiaFreeDelivery.threshold || 0))
+      );
 
       if (config.allIndiaCouriers.enableSurface && cheapestSurface && (!isCod || shiprocketCodAllowed)) {
-        const sRate = cheapestSurface.liveTotalRate;
         options.push(
-          makeOptionPayload({
-            id: 'shiprocket_surface',
-            mode: 'standard',
-            transportMode: 'surface',
-            badge: 'SURFACE',
-            label: config.allIndiaCouriers.surfaceLabel || 'Standard Delivery (Surface)',
-            courierId: cheapestSurface.courierId,
-            courierName: cheapestSurface.courierName,
-            eta: cheapestSurface.estimatedDelivery,
-            rate: sRate,
-            originalRate: sRate,
-            isFree: sRate === 0,
-            baseRate: cheapestSurface.liveBaseFreight,
-            codExtraFee: cheapestSurface.codCharges || 0,
-            bypassShiprocket: false
+          buildSurfaceOptionFromQuote({
+            billableWeightKg: parcel.billableWeightKg,
+            config,
+            matchedZoneRule: null,
+            cheapestSurface,
+            isCod,
+            freeThresholdUnlocked: localFreeAllIndiaUnlocked,
+            applyFreeToCod: config.allIndiaFreeDelivery.applyToCod !== false
           })
         );
-      }
-
-      if (
-        config.allIndiaCouriers.enableAir &&
-        cheapestAir &&
-        (!isCod || (shiprocketCodAllowed && config.codRules.allowCodOnAir))
-      ) {
-        const aRate = cheapestAir.liveTotalRate;
-        options.push(
-          makeOptionPayload({
-            id: 'shiprocket_air',
-            mode: 'standard',
-            transportMode: 'air',
-            badge: 'AIR',
-            label: config.allIndiaCouriers.airLabel || 'Express Delivery (Air)',
-            courierId: cheapestAir.courierId,
-            courierName: cheapestAir.courierName,
-            eta: cheapestAir.estimatedDelivery,
-            rate: aRate,
-            originalRate: aRate,
-            isFree: aRate === 0,
-            baseRate: cheapestAir.liveBaseFreight,
-            codExtraFee: cheapestAir.codCharges || 0,
-            bypassShiprocket: false
-          })
-        );
-      }
-
-      // Safety net: if Quick riders are offline/timed out, offer Local Self-Delivery fallback when enabled
-      const hasQuick = options.some((o) => o.id === 'shiprocket_quick');
-      const hasSurface = options.some((o) => o.id === 'shiprocket_surface');
-      const hasLocalSelf = options.some((o) => o.id === 'local_self');
-
-      if (!hasQuick && !hasLocalSelf && lz.fallbackToSelfWhenQuickOffline && localSelfOption && (!hasSurface || quickStatus.checked)) {
-        const fallbackLocal = {
-          ...localSelfOption,
-          note: quickTimedOut
-            ? 'Hyperlocal riders did not respond in time — Local Self-Delivery available!'
-            : 'Quick riders currently offline — Local Self-Delivery available!'
-        };
-        if (!hasSurface) {
-          options.unshift(fallbackLocal);
-        } else {
-          options.push(fallbackLocal);
-        }
       }
 
       if (options.length === 0 && !shiprocketReachable && (!isCod || shiprocketCodAllowed)) {
-        const fbRate = Number(config.fallbackStandardFee ?? 59) + (isCod ? Number(config.codRules.fixedCodFee ?? 45) : 0);
         options.push(
-          makeOptionPayload({
-            id: 'shiprocket_surface',
-            mode: 'standard',
-            transportMode: 'surface',
-            badge: 'SURFACE',
-            label: config.allIndiaCouriers.surfaceLabel || 'Standard Delivery (Surface)',
-            courierName: 'Standard Courier',
-            eta: '2–5 Days',
-            rate: fbRate,
-            originalRate: fbRate,
-            isFree: fbRate === 0,
-            isFallback: true
+          buildSurfaceOptionFromQuote({
+            billableWeightKg: parcel.billableWeightKg,
+            config,
+            matchedZoneRule: null,
+            cheapestSurface: null,
+            isCod,
+            freeThresholdUnlocked: localFreeAllIndiaUnlocked,
+            applyFreeToCod: config.allIndiaFreeDelivery.applyToCod !== false
           })
         );
       }
 
-      // Choose smart default for Local Zone
-      if (lz.mode === 'both_self_and_quick') {
-        const localOpt = options.find((o) => o.id === 'local_self');
-        const quickOpt = options.find((o) => o.id === 'shiprocket_quick');
-        if (localOpt && quickOpt) {
-          defaultOptionId = localOpt.rate <= quickOpt.rate ? 'local_self' : 'shiprocket_quick';
-        } else {
-          defaultOptionId = options[0]?.id || null;
-        }
+      if (options.some((o) => o.id === 'shiprocket_quick')) {
+        defaultOptionId = 'shiprocket_quick';
+      } else if (shouldIncludeLocalSelf && localSelfOption) {
+        defaultOptionId = 'local_self';
+      } else if (options.some((o) => o.id === 'shiprocket_surface')) {
+        defaultOptionId = 'shiprocket_surface';
       } else {
-        if (hasQuick) defaultOptionId = 'shiprocket_quick';
-        else if (hasSurface) defaultOptionId = 'shiprocket_surface';
-        else if (options.some((o) => o.id === 'local_self')) defaultOptionId = 'local_self';
-        else defaultOptionId = options[0]?.id || null;
+        defaultOptionId = options[0]?.id || null;
       }
 
-      if (options.some((o) => o.id === 'local_self') && sd.freeDeliveryEnabled) {
+      if (shouldIncludeLocalSelf && sd.freeDeliveryEnabled) {
         freeDeliveryBanner = buildFreeDeliveryBanner({
           enabled: true,
           threshold: sd.freeDeliveryThreshold,
@@ -1118,10 +1347,15 @@ async function calculateQuote({
     // CASE B: CUSTOM ZONE RULE OR ALL-INDIA DEFAULT
     // ============================================================================
     const allowSelfInZone = Boolean(matchedZoneRule?.deliveryModes?.allowSelfDelivery);
+    const allowQuickInZone =
+      Boolean(hasDeliveryCoords) &&
+      (!matchedZoneRule || matchedZoneRule.deliveryModes?.allowQuickHyperlocal !== false) &&
+      (distanceKm === null || distanceKm <= Math.max(25, Number(lz.radiusKm || 15)));
     const allowSurfaceInZone =
       config.allIndiaCouriers.enableSurface &&
       (!matchedZoneRule || matchedZoneRule.deliveryModes?.allowSurface !== false);
     const allowAirInZone =
+      !hideAirForLocalOrSameCity &&
       config.allIndiaCouriers.enableAir &&
       (!matchedZoneRule || matchedZoneRule.deliveryModes?.allowAir !== false);
 
@@ -1129,9 +1363,12 @@ async function calculateQuote({
 
     let dualVal = prefetchedDualDone ? prefetchedDualResult : null;
     let shiprocketReachable = prefetchedDualDone ? prefetchedDualSuccess : false;
+    let quickVal = null;
+
+    const caseBTasks = [];
     if (!codBlocked && (allowSurfaceInZone || allowAirInZone) && !prefetchedDualDone) {
-      try {
-        dualVal = await runWithDeadline(
+      caseBTasks.push(
+        runWithDeadline(
           srClient.getDualServiceability({
             deliveryPincode: cleanPin,
             weight: parcel.billableWeightKg,
@@ -1144,21 +1381,91 @@ async function calculateQuote({
           }),
           STANDARD_LIVE_TIMEOUT_MS,
           'Standard serviceability timed out'
-        );
-        shiprocketReachable = true;
-        if (canUseQuoteCache) {
-          setLruCache(
-            LIVE_SR_CACHE,
-            srCacheKey,
-            { dualResult: dualVal, shiprocketReachable: true },
-            QUOTE_CACHE_MAX_ENTRIES,
-            QUOTE_CACHE_TTL_MS
-          );
-        }
-      } catch (err) {
-        console.warn('[ShippingEngine] Shiprocket serviceability fallback:', err.message);
-        shiprocketReachable = false;
-      }
+        )
+          .then((val) => {
+            dualVal = val;
+            shiprocketReachable = true;
+            if (canUseQuoteCache) {
+              setLruCache(
+                LIVE_SR_CACHE,
+                srCacheKey,
+                { dualResult: dualVal, shiprocketReachable: true },
+                QUOTE_CACHE_MAX_ENTRIES,
+                QUOTE_CACHE_TTL_MS
+              );
+            }
+          })
+          .catch((err) => {
+            console.warn('[ShippingEngine] Shiprocket serviceability fallback:', err.message);
+            shiprocketReachable = false;
+          })
+      );
+    }
+
+    if (!codBlocked && allowQuickInZone) {
+      const parcelActualWeight = Number(parcel.actualWeightKg || parcel.billableWeightKg || 0.5);
+      caseBTasks.push(
+        runWithDeadline(
+          srClient.getHyperlocalServiceability({
+            deliveryPincode: cleanPin,
+            deliveryLat: rawLat,
+            deliveryLng: rawLng,
+            pickupLatOverride: config.pickupLat,
+            pickupLngOverride: config.pickupLng,
+            weight: parcelActualWeight,
+            length: parcel.length,
+            breadth: parcel.breadth,
+            height: parcel.height,
+            isCod,
+            declaredValue: numericSubtotal,
+            localPincodesOverride: lz.pincodes,
+            localRadiusKmOverride: Math.max(25, Number(lz.radiusKm || 15)),
+            timeoutMs: HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS
+          }),
+          HYPERLOCAL_SERVICEABILITY_TIMEOUT_MS,
+          'Hyperlocal riders did not respond in time'
+        )
+          .then((val) => {
+            quickVal = val;
+          })
+          .catch(() => {
+            quickVal = null;
+          })
+      );
+    }
+
+    if (caseBTasks.length > 0) {
+      await Promise.allSettled(caseBTasks);
+    }
+
+    const builtCaseBQuick =
+      !codBlocked && quickVal
+        ? buildQuickOptionsFromResult(quickVal, { isCod, distanceKm })
+        : { quickOptions: [], quickRiders: [] };
+    if (builtCaseBQuick.quickOptions.length > 0) {
+      quickRiders = builtCaseBQuick.quickRiders;
+      options.push(...builtCaseBQuick.quickOptions);
+      quickStatus = {
+        checked: true,
+        available: true,
+        debugReason: null,
+        ridersCount: quickRiders.length,
+        prepaidCheaperNotice: quickVal?.prepaidCheaperNotice ?? null,
+        pickupSource: quickVal?.pickupCoords?.source || resolvedPickup.source,
+        reason: null
+      };
+    } else if (allowQuickInZone && quickVal) {
+      quickStatus = {
+        checked: true,
+        available: false,
+        debugReason: quickVal.debugReason || 'NO_LIVE_RIDERS_IN_AREA',
+        codRestricted: Boolean(quickVal.codRestricted),
+        cheapestPrepaidRate: quickVal.cheapestPrepaidRate ?? null,
+        ridersCount: 0,
+        pickupSource: quickVal.pickupCoords?.source || resolvedPickup.source,
+        ...(quickVal.rawError ? { rawError: quickVal.rawError } : {}),
+        reason: quickVal.reason || 'No hyperlocal riders available'
+      };
     }
 
     // Determine effective Free Delivery rule for this zone
@@ -1166,6 +1473,7 @@ async function calculateQuote({
       enabled: Boolean(config.allIndiaFreeDelivery.enabled),
       threshold: Number(config.allIndiaFreeDelivery.threshold || 0),
       applyToSurfaceOnly: config.allIndiaFreeDelivery.applyToSurfaceOnly !== false,
+      applyToCod: config.allIndiaFreeDelivery.applyToCod !== false,
       showPromoMessage: config.allIndiaFreeDelivery.showPromoMessage !== false,
       promoMessage: config.allIndiaFreeDelivery.promoMessage,
       unlockedMessage: config.allIndiaFreeDelivery.unlockedMessage
@@ -1216,78 +1524,15 @@ async function calculateQuote({
       (matchedZoneRule && ['fixed_rate', 'free'].includes(matchedZoneRule.pricingOverrideMode));
 
     if (allowSurfaceInZone && !codBlocked && (cheapestSurface || canOfferSurfaceFallback)) {
-      const prepaidBaseRate = computePrepaidSurfaceRate({
-        billableWeightKg: parcel.billableWeightKg,
-        config,
-        matchedZoneRule,
-        cheapestSurface
-      });
-      const isForceFreeZone = matchedZoneRule?.pricingOverrideMode === 'free';
-      const surfaceFree = Boolean(freeThresholdUnlocked || isForceFreeZone);
-
-      let finalRate;
-      let originalRate;
-      let codExtraFee = 0;
-      let baseRate = prepaidBaseRate;
-
-      if (!isCod) {
-        originalRate = Math.ceil(prepaidBaseRate);
-        finalRate = surfaceFree ? 0 : originalRate;
-      } else {
-        const effCodMode =
-          matchedZoneRule?.codPricingMode && matchedZoneRule.codPricingMode !== 'use_global'
-            ? matchedZoneRule.codPricingMode
-            : config.codRules.pricingMode;
-        const effCodFee =
-          matchedZoneRule?.codPricingMode === 'shipping_plus_fixed_fee'
-            ? Number(matchedZoneRule.codFixedFee ?? 45)
-            : Number(config.codRules.fixedCodFee ?? 45);
-
-        if (effCodMode === 'live_cod') {
-          const liveTotal = cheapestSurface
-            ? cheapestSurface.liveTotalRate
-            : Number(config.fallbackStandardFee ?? 59) + effCodFee;
-          const liveBase = cheapestSurface
-            ? cheapestSurface.liveBaseFreight
-            : Number(config.fallbackStandardFee ?? 59);
-          const liveCodOnly = Math.max(0, liveTotal - liveBase);
-          baseRate = liveBase;
-          codExtraFee = liveCodOnly;
-          originalRate = liveTotal;
-          finalRate = surfaceFree ? liveCodOnly : liveTotal;
-        } else {
-          // shipping_plus_fixed_fee
-          const usesLiveBase =
-            (!matchedZoneRule || matchedZoneRule.pricingOverrideMode === 'use_global') &&
-            ((parcel.billableWeightKg <= 0.5 && config.prepaidSlabs.slab0To05.pricingMode === 'live') ||
-              (parcel.billableWeightKg > 0.5 && parcel.billableWeightKg <= 1 && config.prepaidSlabs.slab05To1.pricingMode === 'live') ||
-              (parcel.billableWeightKg > 1 && config.prepaidSlabs.slabAbove1.pricingMode === 'live'));
-          const effectiveShippingBase =
-            usesLiveBase && cheapestSurface ? cheapestSurface.liveBaseFreight : prepaidBaseRate;
-          baseRate = effectiveShippingBase;
-          codExtraFee = effCodFee;
-          originalRate = Math.ceil(effectiveShippingBase + effCodFee);
-          finalRate = Math.ceil((surfaceFree ? 0 : effectiveShippingBase) + effCodFee);
-        }
-      }
-
       options.push(
-        makeOptionPayload({
-          id: 'shiprocket_surface',
-          mode: 'standard',
-          transportMode: 'surface',
-          badge: 'SURFACE',
-          label: config.allIndiaCouriers.surfaceLabel || 'Standard Delivery (Surface)',
-          courierId: cheapestSurface?.courierId || null,
-          courierName: cheapestSurface?.courierName || 'Standard Courier',
-          eta: cheapestSurface?.estimatedDelivery || '3–6 Days',
-          rate: finalRate,
-          originalRate,
-          isFree: finalRate === 0,
-          baseRate,
-          codExtraFee,
-          bypassShiprocket: false,
-          isFallback: !cheapestSurface
+        buildSurfaceOptionFromQuote({
+          billableWeightKg: parcel.billableWeightKg,
+          config,
+          matchedZoneRule,
+          cheapestSurface,
+          isCod,
+          freeThresholdUnlocked,
+          applyFreeToCod: freeRule.applyToCod !== false
         })
       );
     }
@@ -1301,10 +1546,11 @@ async function calculateQuote({
     ) {
       const airRate = cheapestAir.liveTotalRate;
       const airFree = Boolean(
-        (freeRule.enabled &&
+        ((freeRule.enabled &&
           freeRule.applyToSurfaceOnly === false &&
-          numericSubtotal >= freeRule.threshold) ||
-          matchedZoneRule?.pricingOverrideMode === 'free'
+          numericSubtotal >= freeRule.threshold &&
+          (!isCod || freeRule.applyToCod !== false)) ||
+          matchedZoneRule?.pricingOverrideMode === 'free')
       );
       options.push(
         makeOptionPayload({
@@ -1336,7 +1582,7 @@ async function calculateQuote({
       }
     }
 
-    if (freeRule.enabled) {
+    if (freeRule.enabled && (!isCod || freeRule.applyToCod !== false)) {
       freeDeliveryBanner = buildFreeDeliveryBanner({
         enabled: true,
         threshold: freeRule.threshold,
@@ -1363,6 +1609,7 @@ async function calculateQuote({
     freeDeliveryBanner,
     codInfo,
     quickStatus,
+    quickRiders,
     options,
     defaultOptionId: selectedOption ? selectedOption.id : null,
     selectedOption,

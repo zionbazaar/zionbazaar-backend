@@ -35,7 +35,7 @@ const productSchema = new mongoose.Schema({
   price: { type: Number, required: true, min: 0 },
   discountPrice: { type: Number, min: 0 },
   category: { type: String, required: true },
-  subCategory: { type: String, trim: true, maxlength: 80 },
+  subCategory: { type: String, trim: true, default: '', maxlength: 80 },
   brand: { type: String, trim: true },
   sku: { type: String, trim: true, maxlength: 80 },
   netQuantity: { type: String, trim: true, maxlength: 80 },

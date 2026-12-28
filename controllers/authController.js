@@ -7,7 +7,7 @@ const User = require('../models/User');
 const Order = require('../models/Order');
 const Wishlist = require('../models/Wishlist');
 const sendEmail = require('../utils/sendEmail');
-const { normalizeIndianMobile } = require('../utils/phone');
+const { normalizeIndianMobile, validateIndianMobile } = require('../utils/phone');
 const {
   MAX_SAVED_ADDRESSES,
   validateAndNormalizeAddress,
@@ -647,13 +647,14 @@ exports.googleAuth = async (req, res, next) => {
 
 exports.updatePhone = async (req, res, next) => {
   try {
-    const normalizedPhone = normalizeIndianMobile(req.body?.phone);
-    if (!normalizedPhone) {
+    const phoneCheck = validateIndianMobile(req.body?.phone);
+    if (!phoneCheck.valid) {
       return res.status(400).json({
         success: false,
         message: 'Please enter a valid 10-digit Indian mobile number.',
       });
     }
+    const normalizedPhone = phoneCheck.phone;
 
     const userId = req.user?._id || req.user?.id;
     const updatedUser = await User.findByIdAndUpdate(
@@ -785,14 +786,14 @@ exports.updateProfile = async (req, res, next) => {
       if (!rawPhone) {
         updateFields.phone = '';
       } else {
-        const normalizedPhone = normalizeIndianMobile(rawPhone);
-        if (!normalizedPhone) {
+        const phoneCheck = validateIndianMobile(rawPhone);
+        if (!phoneCheck.valid) {
           return res.status(400).json({
             success: false,
             message: 'Please enter a valid 10-digit Indian mobile number.',
           });
         }
-        updateFields.phone = normalizedPhone;
+        updateFields.phone = phoneCheck.phone;
       }
     }
 

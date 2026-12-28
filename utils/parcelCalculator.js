@@ -137,39 +137,45 @@ function extractParsedWeightKg(product) {
   return null;
 }
 
-function resolveUnitWeightKg(product = {}) {
+function resolveUnitWeightKgWithMeta(product = {}) {
   const dbWeight = parseFinitePositive(product?.weight);
   const parsedKg = extractParsedWeightKg(product);
 
-  if (dbWeight !== null) {
-    // Override stale 0.5 kg schema default when item label explicitly states <= 350 g
-    if (
-      Math.abs(dbWeight - LEGACY_DEFAULT_WEIGHT_KG) < 0.0001 &&
-      parsedKg !== null &&
-      parsedKg <= 0.35
-    ) {
-      return parsedKg;
+  if (parsedKg !== null && parsedKg > 0) {
+    if (dbWeight === null) {
+      return { weightKg: parsedKg, hasExplicitWeight: true };
+    }
+    // Override stale 0.5 kg schema default when item label explicitly states weight
+    if (Math.abs(dbWeight - LEGACY_DEFAULT_WEIGHT_KG) < 0.0001) {
+      return { weightKg: parsedKg, hasExplicitWeight: true };
     }
     // Guard if grams were accidentally stored in kg field while title explicitly declares grams/ml
     if (
-      parsedKg !== null &&
       dbWeight >= 10 &&
       Math.abs(dbWeight / 1000 - parsedKg) <= Math.max(0.05, parsedKg * 0.25)
     ) {
-      return parsedKg;
+      return { weightKg: parsedKg, hasExplicitWeight: true };
     }
+    // Guard against implausibly inflated DB weight relative to product label
+    if (dbWeight > Math.max(parsedKg * 2.5, parsedKg + 0.3) || dbWeight < parsedKg * 0.5) {
+      return { weightKg: parsedKg, hasExplicitWeight: true };
+    }
+    return { weightKg: dbWeight, hasExplicitWeight: true };
+  }
+
+  if (dbWeight !== null) {
     const unitLower = String(product?.unit || '').trim().toLowerCase();
     if (/^(?:g|gm|gms|grams?|ml)$/.test(unitLower) && dbWeight >= 10) {
-      return Number((dbWeight / 1000).toFixed(4));
+      return { weightKg: Number((dbWeight / 1000).toFixed(4)), hasExplicitWeight: true };
     }
-    return dbWeight;
+    return { weightKg: dbWeight, hasExplicitWeight: true };
   }
 
-  if (parsedKg !== null) {
-    return parsedKg;
-  }
+  return { weightKg: DEFAULT_ITEM_WEIGHT_KG, hasExplicitWeight: false };
+}
 
-  return DEFAULT_ITEM_WEIGHT_KG;
+function resolveUnitWeightKg(product = {}) {
+  return resolveUnitWeightKgWithMeta(product).weightKg;
 }
 
 function resolveItemDimensionsCm(product = {}, unitWeightKg = DEFAULT_ITEM_WEIGHT_KG) {
@@ -185,10 +191,10 @@ function resolveItemDimensionsCm(product = {}, unitWeightKg = DEFAULT_ITEM_WEIGH
     };
   }
 
-  // Old Product schema defaulted to 15x15x10 cm; use compact 10x10x5 cm on lightweight <= 350g items
+  // Old Product schema defaulted to 15x15x10 cm; use compact 10x10x5 cm on standard items <= 0.5 kg
   const isLegacyDefaultDims =
     Math.abs(l - 15) < 0.01 && Math.abs(b - 15) < 0.01 && Math.abs(h - 10) < 0.01;
-  if (isLegacyDefaultDims && unitWeightKg <= 0.35) {
+  if (isLegacyDefaultDims && unitWeightKg <= 0.5) {
     return {
       length: DEFAULT_ITEM_LENGTH_CM,
       breadth: DEFAULT_ITEM_BREADTH_CM,
@@ -200,15 +206,18 @@ function resolveItemDimensionsCm(product = {}, unitWeightKg = DEFAULT_ITEM_WEIGH
 }
 
 /**
- * Calculate 3D packed box dimensions & billable weight for cart/order items.
- * Uses cube-root packing with 15% buffer instead of linear height stacking.
+ * Calculate 3D packed box dimensions & actual cart weight.
+ * Uses realistic dimensions without artificial buffers and falls back to 0.5 kg only when weight is missing.
  */
 function calculateParcelSpecs(items = []) {
   let totalActualWeight = 0;
+  let anyExplicitWeight = false;
   let totalVolCm3 = 0;
+  let totalQty = 0;
   let maxL = DEFAULT_ITEM_LENGTH_CM;
   let maxB = DEFAULT_ITEM_BREADTH_CM;
   let maxH = DEFAULT_ITEM_HEIGHT_CM;
+  let singleDims = null;
 
   if (!Array.isArray(items) || items.length === 0) {
     const length = DEFAULT_ITEM_LENGTH_CM;
@@ -216,7 +225,7 @@ function calculateParcelSpecs(items = []) {
     const height = DEFAULT_ITEM_HEIGHT_CM;
     const volumetricWeightKg = Number(((length * breadth * height) / 5000).toFixed(2));
     return {
-      actualWeightKg: DEFAULT_ITEM_WEIGHT_KG,
+      actualWeightKg: 0.5,
       billableWeightKg: 0.5,
       weight: 0.5,
       length,
@@ -229,9 +238,14 @@ function calculateParcelSpecs(items = []) {
   for (const item of items) {
     const product = item?.product && typeof item.product === 'object' ? item.product : (item || {});
     const qty = Math.max(1, Math.floor(Number(item?.quantity ?? 1) || 1));
-    const unitWeightKg = resolveUnitWeightKg(product);
+    const { weightKg: unitWeightKg, hasExplicitWeight } = resolveUnitWeightKgWithMeta(product);
+    if (hasExplicitWeight) {
+      anyExplicitWeight = true;
+    }
     const dims = resolveItemDimensionsCm(product, unitWeightKg);
 
+    totalQty += qty;
+    singleDims = dims;
     totalActualWeight += unitWeightKg * qty;
     totalVolCm3 += dims.length * dims.breadth * dims.height * qty;
     maxL = Math.max(maxL, Math.min(45, Math.ceil(dims.length)));
@@ -239,14 +253,25 @@ function calculateParcelSpecs(items = []) {
     maxH = Math.max(maxH, Math.min(35, Math.ceil(dims.height)));
   }
 
-  const bufferedVolCm3 = totalVolCm3 * 1.15;
-  const side = Math.cbrt(bufferedVolCm3);
-  const length = Math.max(maxL, Math.min(45, Math.ceil(side * 1.25)));
-  const breadth = Math.max(maxB, Math.min(40, Math.ceil(side)));
-  const height = Math.max(maxH, Math.min(35, Math.ceil(bufferedVolCm3 / (length * breadth))));
+  let length;
+  let breadth;
+  let height;
+  if (items.length === 1 && totalQty === 1 && singleDims) {
+    length = Math.min(45, Math.max(1, Math.ceil(singleDims.length)));
+    breadth = Math.min(40, Math.max(1, Math.ceil(singleDims.breadth)));
+    height = Math.min(35, Math.max(1, Math.ceil(singleDims.height)));
+  } else {
+    const side = Math.cbrt(Math.max(1, totalVolCm3));
+    length = Math.max(maxL, Math.min(45, Math.ceil(side)));
+    breadth = Math.max(maxB, Math.min(40, Math.ceil(side)));
+    height = Math.max(maxH, Math.min(35, Math.ceil(totalVolCm3 / (length * breadth))));
+  }
 
-  const actualWeightKg = Number(totalActualWeight.toFixed(2));
-  const billableWeightKg = Math.max(0.5, actualWeightKg);
+  // Use actual cart weight when available; apply 0.5 kg minimum only when weight metadata is missing.
+  const actualWeightKg = anyExplicitWeight && totalActualWeight > 0
+    ? Number(Math.max(0.05, totalActualWeight).toFixed(2))
+    : 0.5;
+  const billableWeightKg = actualWeightKg;
   const volumetricWeightKg = Number(((length * breadth * height) / 5000).toFixed(2));
 
   return {

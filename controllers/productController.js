@@ -22,6 +22,7 @@ function buildProductListCacheKey(reqQuery = {}) {
   const normStr = (val) => (val !== undefined && val !== null ? String(val).trim().toLowerCase() : '');
   return `${responseCache.CACHE_PREFIXES.PRODUCTS}list:${JSON.stringify({
     c: normStr(reqQuery.category),
+    sub: normStr(reqQuery.subCategory),
     min: reqQuery.minPrice !== undefined && reqQuery.minPrice !== '' ? String(reqQuery.minPrice).trim() : '',
     max: reqQuery.maxPrice !== undefined && reqQuery.maxPrice !== '' ? String(reqQuery.maxPrice).trim() : '',
     q: normStr(reqQuery.search),
@@ -54,6 +55,7 @@ exports.getProducts = async (req, res, next) => {
   try {
     const {
       category,
+      subCategory,
       minPrice,
       maxPrice,
       search,
@@ -152,6 +154,9 @@ exports.getProducts = async (req, res, next) => {
     if (category) {
         query.category = { $regex: escapeRegex(category), $options: 'i' };
     }
+    if (subCategory) {
+        query.subCategory = { $regex: escapeRegex(String(subCategory).trim()), $options: 'i' };
+    }
 
     if (isFeatured && String(isFeatured).toLowerCase() !== 'false') query.isFeatured = true;
     if (minPrice || maxPrice) {
@@ -169,6 +174,7 @@ exports.getProducts = async (req, res, next) => {
                 { name: { $regex: word, $options: 'i' } },
                 { description: { $regex: word, $options: 'i' } },
                 { category: { $regex: word, $options: 'i' } },
+                { subCategory: { $regex: word, $options: 'i' } },
                 { tags: { $regex: word, $options: 'i' } }
             ]
         }));

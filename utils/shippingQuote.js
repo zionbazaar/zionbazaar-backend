@@ -131,6 +131,7 @@ async function resolveVerifiedItems(rawItems, userId = null, { checkStock = fals
       product: productDoc._id,
       productDoc,
       name: productDoc.name,
+      sku: String(productDoc.sku || '').trim(),
       quantity,
       price: unitPrice,
       image: getPrimaryOrderItemImage(productDoc)
@@ -212,19 +213,43 @@ function pickVerifiedDeliveryOption(quote, requestedOptionOrMode = 'shiprocket_s
 
   let requestedId = '';
   let requestedLegacyMode = '';
+  let requestedCourierId = '';
   if (requestedOptionOrMode && typeof requestedOptionOrMode === 'object') {
     requestedId = String(requestedOptionOrMode.selectedDeliveryOptionId || '').trim();
     requestedLegacyMode = String(requestedOptionOrMode.deliveryMode || '').trim().toLowerCase();
+    if (
+      requestedOptionOrMode.selectedCourierId !== undefined &&
+      requestedOptionOrMode.selectedCourierId !== null &&
+      String(requestedOptionOrMode.selectedCourierId).trim() !== ''
+    ) {
+      requestedCourierId = String(requestedOptionOrMode.selectedCourierId).trim();
+    }
   } else {
     const raw = String(requestedOptionOrMode || '').trim();
-    if (['local_self', 'shiprocket_quick', 'shiprocket_surface', 'shiprocket_air'].includes(raw)) {
+    if (
+      ['local_self', 'shiprocket_quick', 'shiprocket_hyperlocal', 'shiprocket_surface', 'shiprocket_air'].includes(raw) ||
+      raw.startsWith('shiprocket_quick_')
+    ) {
       requestedId = raw;
     } else {
       requestedLegacyMode = raw.toLowerCase();
     }
   }
 
+  if (requestedCourierId && (requestedLegacyMode === 'quick' || requestedId.startsWith('shiprocket_quick') || requestedId === 'shiprocket_hyperlocal')) {
+    const courierMatch = options.find(
+      (o) => (o.mode === 'quick' || o.shippingType === 'shiprocket_hyperlocal') && String(o.courierId ?? '') === requestedCourierId
+    );
+    if (courierMatch) {
+      return courierMatch;
+    }
+  }
+
   if (requestedId) {
+    if (requestedId === 'shiprocket_hyperlocal') {
+      const hyperMatch = options.find((o) => o.id === 'shiprocket_quick' || o.mode === 'quick');
+      if (hyperMatch) return hyperMatch;
+    }
     const exactMatch = options.find((o) => o.id === requestedId);
     if (!exactMatch) {
       throw createHttpError(
@@ -274,6 +299,7 @@ function pickVerifiedDeliveryOption(quote, requestedOptionOrMode = 'shiprocket_s
 }
 
 module.exports = {
+  getPrimaryOrderItemImage,
   resolveVerifiedItems,
   computeShippingQuote,
   pickVerifiedDeliveryOption

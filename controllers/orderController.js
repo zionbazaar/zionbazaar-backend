@@ -20,13 +20,23 @@ const {
   validateShippingAddress,
   buildAuthoritativeOrderShippingFields
 } = require('../utils/orderConcurrency');
-const { backfillUserPhoneIfMissing } = require('../utils/phone');
+const { backfillUserPhoneIfMissing, validateIndianMobile } = require('../utils/phone');
 const { saveFirstOrderAddressIfEmpty } = require('../utils/address');
 const {
   prepareWalletRedemption,
   deductWalletBalanceAtomically,
   rollbackWalletDeduction
 } = require('../utils/referralService');
+const {
+  PRE_DISPATCH_ORDER_STATUSES,
+  buildInitialOrderProMaxFields,
+  getOrderAutomationSettings,
+  getPublicPolicyPayload,
+  isOrderCancellableByCustomer,
+  restoreOrderStockIdempotent,
+  refundOrderWalletIdempotent,
+  sanitizeOrderForCustomer
+} = require('../utils/orderAutomation');
 
 exports.createOrder = async (req, res, next) => {
   try {
@@ -37,6 +47,7 @@ exports.createOrder = async (req, res, next) => {
       paymentInfo,
       deliveryMode = 'standard',
       selectedDeliveryOptionId = '',
+      selectedCourierId = null,
       deliveryPincode,
       deliveryLat,
       deliveryLng,
@@ -51,13 +62,14 @@ exports.createOrder = async (req, res, next) => {
       paymentMethod: normalizedMethod
     });
 
-    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode);
+    const addressErr = validateShippingAddress(shippingAddress, deliveryPincode, req.body?.phone);
     if (addressErr) {
       return res.status(400).json({ success: false, message: addressErr });
     }
 
     const pincode = String(deliveryPincode || shippingAddress.zipCode).trim();
-    const normalizedPhone = String(shippingAddress.phone || '').trim();
+    const phoneCheck = validateIndianMobile(shippingAddress.phone ?? req.body?.phone);
+    const normalizedPhone = phoneCheck.valid ? phoneCheck.phone : '';
     const normalizedIdempotencyKey =
       typeof idempotencyKey === 'string' && idempotencyKey.trim()
         ? idempotencyKey.trim()
@@ -125,7 +137,8 @@ exports.createOrder = async (req, res, next) => {
       });
       const selectedOption = pickVerifiedDeliveryOption(quote, {
         selectedDeliveryOptionId,
-        deliveryMode
+        deliveryMode,
+        selectedCourierId
       });
 
       // Re-check guards right before persisting in case of cross-user phone+pincode or multi-instance race
@@ -141,6 +154,12 @@ exports.createOrder = async (req, res, next) => {
         quote,
         normalizedMethod,
         requireAdminCodConfirmation: shippingEngine?.requireAdminCodConfirmation !== false
+      });
+      const proMaxFields = await buildInitialOrderProMaxFields({
+        ...shippingFields,
+        paymentMethod: normalizedMethod,
+        deliveryPincode: pincode,
+        createdAt: new Date()
       });
       const orderPayableBeforeWallet = Number((itemsPrice + shippingFields.shippingFee).toFixed(2));
       const { walletDiscount, finalPayableAmount } = await prepareWalletRedemption({
@@ -165,9 +184,10 @@ exports.createOrder = async (req, res, next) => {
         order = await Order.create({
           _id: newOrderId,
           user: req.user.id,
-          orderItems: verifiedItems.map(({ product, name, quantity, price, image }) => ({
+          orderItems: verifiedItems.map(({ product, name, sku, quantity, price, image }) => ({
             product,
             name,
+            sku: sku || '',
             quantity,
             price,
             image
@@ -187,6 +207,7 @@ exports.createOrder = async (req, res, next) => {
           walletDiscount,
           totalPrice,
           ...shippingFields,
+          ...proMaxFields,
           deliveryPincode: pincode,
           deliveryLat:
             deliveryLat !== null && deliveryLat !== undefined && String(deliveryLat).trim() !== '' && Number.isFinite(Number(deliveryLat))
@@ -223,7 +244,7 @@ exports.createOrder = async (req, res, next) => {
         success: true,
         message: 'Order already placed',
         duplicatePrevented: true,
-        order: outcome.order
+        order: sanitizeOrderForCustomer(outcome.order)
       });
     }
 
@@ -257,7 +278,7 @@ exports.createOrder = async (req, res, next) => {
           finalOrder.codConfirmationStatus === 'pending_confirmation'
             ? 'COD Order placed — awaiting admin confirmation before dispatch'
             : 'Order placed',
-        order: finalOrder
+        order: sanitizeOrderForCustomer(finalOrder)
       });
     }
 
@@ -265,7 +286,20 @@ exports.createOrder = async (req, res, next) => {
     return res.status(201).json({
       success: true,
       message: 'Pending Razorpay order created',
-      order: createdOrder
+      order: sanitizeOrderForCustomer(createdOrder)
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getPublicOrderPolicy = async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    const settings = await getOrderAutomationSettings();
+    return res.status(200).json({
+      success: true,
+      ...getPublicPolicyPayload(settings)
     });
   } catch (error) {
     next(error);
@@ -275,10 +309,12 @@ exports.createOrder = async (req, res, next) => {
 exports.getUserOrders = async (req, res, next) => {
   try {
     res.set('Cache-Control', 'private, no-store');
-    const orders = await Order.find({ user: req.user.id })
+    const rawOrders = await Order.find({ user: req.user.id })
+      .select('-adminPrivateNote')
       .sort({ createdAt: -1 })
       .populate('orderItems.product', 'name images')
       .lean();
+    const orders = rawOrders.map(sanitizeOrderForCustomer);
     res.json({ success: true, count: orders.length, orders });
   } catch (error) {
     next(error);
@@ -299,7 +335,236 @@ exports.getOrder = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
-    res.json({ success: true, order });
+    const safeOrder = req.user.role === 'admin' ? order : sanitizeOrderForCustomer(order);
+    res.json({ success: true, order: safeOrder });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.cancelOrder = async (req, res, next) => {
+  try {
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    const order = await Order.findById(orderId);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    const ownerId = String(order.user?._id || order.user || '');
+    if (ownerId !== String(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to cancel this order' });
+    }
+
+    const settings = await getOrderAutomationSettings();
+    if (settings.allowCustomerCancel !== true) {
+      return res.status(403).json({
+        success: false,
+        message: 'Self-service order cancellation is currently disabled. Please contact support.'
+      });
+    }
+
+    if (!isOrderCancellableByCustomer(order)) {
+      const msg =
+        order.orderStatus === 'Cancelled'
+          ? 'This order is already cancelled.'
+          : 'Order cannot be cancelled after it has been shipped or delivered.';
+      return res.status(400).json({ success: false, message: msg });
+    }
+
+    const cleanReason =
+      String(req.body?.reason || 'Cancelled by customer').trim().slice(0, 300) ||
+      'Cancelled by customer';
+    const now = new Date();
+
+    const cancelledOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        user: req.user.id,
+        isDelivered: { $ne: true },
+        orderStatus: { $in: Array.from(PRE_DISPATCH_ORDER_STATUSES) }
+      },
+      {
+        $set: {
+          orderStatus: 'Cancelled',
+          shippingStatus: 'Cancelled',
+          expectedDeliveryText: 'Order Cancelled',
+          'cancellation.cancelledAt': now,
+          'cancellation.cancelledBy': 'customer',
+          'cancellation.reason': cleanReason
+        },
+        $push: {
+          statusHistory: {
+            status: 'Cancelled',
+            label: 'Order Cancelled',
+            note: `Cancelled by customer: ${cleanReason}`,
+            timestamp: now,
+            updatedBy: 'customer'
+          }
+        }
+      },
+      { new: true }
+    );
+
+    if (!cancelledOrder) {
+      return res.status(400).json({
+        success: false,
+        message: 'Order cannot be cancelled because its shipping stage changed.'
+      });
+    }
+
+    let stockResult = { restored: false };
+    if (settings.autoRestoreStockOnCancel) {
+      stockResult = await restoreOrderStockIdempotent(cancelledOrder);
+    }
+
+    let walletResult = { refunded: false, amount: 0 };
+    const shortId = String(cancelledOrder._id).slice(-8).toUpperCase();
+    if (settings.autoRefundWalletOnCancel) {
+      walletResult = await refundOrderWalletIdempotent(
+        cancelledOrder,
+        `Refund: Cancelled Order #${shortId}`
+      );
+    }
+
+    const latestOrder = await Order.findById(cancelledOrder._id)
+      .select('-adminPrivateNote')
+      .populate('orderItems.product', 'name images')
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      message: walletResult.refunded
+        ? `Order cancelled & ₹${walletResult.amount.toFixed(2)} refunded to your wallet.`
+        : 'Order cancelled successfully.',
+      stockRestored: Boolean(stockResult.restored),
+      walletRefunded: Boolean(walletResult.refunded),
+      walletRefundAmount: Number(walletResult.amount || 0),
+      order: sanitizeOrderForCustomer(latestOrder || cancelledOrder)
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.requestOrderReturn = async (req, res, next) => {
+  try {
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    const order = await Order.findById(orderId);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    const ownerId = String(order.user?._id || order.user || '');
+    if (ownerId !== String(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'Not authorized for this order' });
+    }
+
+    const settings = await getOrderAutomationSettings();
+    if (settings.allowReturnRequests !== true) {
+      return res.status(403).json({
+        success: false,
+        message: 'Return and replacement requests are currently disabled.'
+      });
+    }
+
+    if (order.orderStatus !== 'Delivered' && order.isDelivered !== true) {
+      return res.status(400).json({
+        success: false,
+        message: 'Return requests can only be submitted after the order is delivered.'
+      });
+    }
+
+    const currentRetStatus = order.returnRequest?.status || 'None';
+    if (currentRetStatus !== 'None') {
+      return res.status(400).json({
+        success: false,
+        message: 'A return or replacement request has already been submitted for this order.'
+      });
+    }
+
+    const windowDays = Number(settings.returnWindowDays ?? 7);
+    const anchorDate = order.deliveredAt || order.updatedAt || order.createdAt;
+    const elapsedMs = Date.now() - new Date(anchorDate).getTime();
+    const maxWindowMs = windowDays * 24 * 60 * 60 * 1000;
+    if (windowDays <= 0 || !Number.isFinite(elapsedMs) || elapsedMs > maxWindowMs) {
+      return res.status(400).json({
+        success: false,
+        message:
+          windowDays <= 0
+            ? 'Returns are currently not available.'
+            : `The ${windowDays}-day return window for this order has expired.`
+      });
+    }
+
+    const rawType = String(req.body?.type || 'Return').trim();
+    const type = rawType === 'Replacement' ? 'Replacement' : 'Return';
+    const reason = String(req.body?.reason || '').trim().slice(0, 240);
+    const note = String(req.body?.note || '').trim().slice(0, 500);
+    if (!reason) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a reason for your return or replacement request.'
+      });
+    }
+
+    const now = new Date();
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        user: req.user.id,
+        $or: [
+          { 'returnRequest.status': 'None' },
+          { 'returnRequest.status': { $exists: false } },
+          { 'returnRequest.status': null }
+        ]
+      },
+      {
+        $set: {
+          'returnRequest.status': 'Requested',
+          'returnRequest.type': type,
+          'returnRequest.reason': reason,
+          'returnRequest.note': note,
+          'returnRequest.requestedAt': now,
+          'returnRequest.resolvedAt': null,
+          'returnRequest.adminNote': '',
+          'returnRequest.refundedAmount': 0
+        },
+        $push: {
+          statusHistory: {
+            status: type === 'Replacement' ? 'Replacement Requested' : 'Return Requested',
+            label: `${type} Requested`,
+            note: reason + (note ? ` — ${note}` : ''),
+            timestamp: now,
+            updatedBy: 'customer'
+          }
+        }
+      },
+      { new: true }
+    )
+      .select('-adminPrivateNote')
+      .populate('orderItems.product', 'name images')
+      .lean();
+
+    if (!updatedOrder) {
+      return res.status(400).json({
+        success: false,
+        message: 'Return request could not be saved because one already exists.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `${type} request submitted successfully.`,
+      order: sanitizeOrderForCustomer(updatedOrder)
+    });
   } catch (error) {
     next(error);
   }
